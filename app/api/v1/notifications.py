@@ -6,11 +6,15 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user, reject_nulls_for_required
+from app.api.deps import (
+    CurrentUser,
+    get_current_user,
+    reject_nulls_for_required,
+    user_rate_limit,
+)
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
-from app.core.security import hash_token
 from app.models import (
     AuditLog,
     Device,
@@ -81,7 +85,9 @@ async def update_preferences(
 
 
 @router.post("/notifications/whatsapp/start", status_code=status.HTTP_202_ACCEPTED,
-             dependencies=[Depends(rate_limit("whatsapp_start", 5, 600))])
+             dependencies=[Depends(rate_limit("whatsapp_start", 5, 600)),
+                           # Each code is a paid message to a number the user typed.
+                           Depends(user_rate_limit("whatsapp_start_day", 8, 86400))])
 async def whatsapp_start(
     body: WhatsAppStart,
     current: CurrentUser = Depends(get_current_user),
@@ -102,7 +108,7 @@ async def whatsapp_start(
     if last_sent and last_sent > now - timedelta(seconds=30):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
                             "Wait 30 seconds before asking again")
-    code, code_hash = whatsapp.new_code()
+    code, code_hash = whatsapp.new_code(current.user.id)
     try:
         await whatsapp.send_template(phone, get_settings().whatsapp_template_code, code)
     except whatsapp.WhatsAppError as exc:
@@ -130,7 +136,8 @@ async def whatsapp_verify(
             or prefs.whatsapp_code_expires_at <= now
             or prefs.whatsapp_code_attempts >= whatsapp.MAX_CODE_ATTEMPTS):
         raise HTTPException(status.HTTP_410_GONE, "That code expired. Ask for a new one.")
-    if not hmac.compare_digest(hash_token(body.code), prefs.whatsapp_code_hash):
+    if not hmac.compare_digest(whatsapp.code_hash(current.user.id, body.code),
+                               prefs.whatsapp_code_hash):
         prefs.whatsapp_code_attempts += 1
         await db.commit()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "That code isn't right")

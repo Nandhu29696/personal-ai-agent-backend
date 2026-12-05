@@ -201,7 +201,8 @@ async def list_trips(current: CurrentUser = Depends(get_current_user),
                      reverse=True))
 
 
-@router.post("/trips", response_model=TripDetail, status_code=status.HTTP_201_CREATED)
+@router.post("/trips", response_model=TripDetail, status_code=status.HTTP_201_CREATED,
+             dependencies=[Depends(user_rate_limit("trip_create", 10, 3600))])
 async def create_trip(body: TripIn, current: CurrentUser = Depends(get_current_user),
                       db: AsyncSession = Depends(get_db)) -> TripDetail:
     count = await db.scalar(select(func.count()).select_from(Trip)

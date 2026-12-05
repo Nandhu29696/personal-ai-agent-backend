@@ -3,9 +3,10 @@
 Admin is granted in three ways only:
 - the admin CLI:  uv run python -m app.admin grant <email>
 - another admin, in the Admin area (audited)
-- ADMIN_EMAILS in .env, and only for a *verified* email (Google sign-in, or a password
-  account that entered the code we emailed). Until then it never gets admin from that list;
-  otherwise anyone could register an admin's address first and take the role.
+- ADMIN_EMAILS in .env, and only for an account that signs in with Google with that
+  (Google-verified) address. A password account never gets admin from the list, even after
+  confirming its email with a code: otherwise anyone could register an admin's address first
+  and, given time, guess the code.
 
 Nobody can remove the last admin, or their own admin role.
 """
@@ -16,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.models import AuditLog, Role, User, UserRole
+from app.models import AuditLog, OAuthIdentity, Role, User, UserRole
 from app.models.base import utcnow
 
 USER = "user"
@@ -61,21 +62,25 @@ async def _add(db: AsyncSession, user_id: uuid.UUID, name: str,
     return True
 
 
-def _admin_email(user: User) -> bool:
-    return user.email_verified and user.email.lower() in get_settings().admin_emails
+async def _admin_email(db: AsyncSession, user: User) -> bool:
+    if not (user.email_verified and user.email.lower() in get_settings().admin_emails):
+        return False
+    google = await db.scalar(select(OAuthIdentity.id).where(
+        OAuthIdentity.user_id == user.id, OAuthIdentity.provider == "google").limit(1))
+    return google is not None
 
 
 async def give_default_roles(db: AsyncSession, user: User) -> None:
     """New accounts: "user", plus "admin" for a verified email listed in ADMIN_EMAILS."""
     await _add(db, user.id, USER, None)
-    if _admin_email(user):
+    if await _admin_email(db, user):
         await _add(db, user.id, ADMIN, None)
 
 
 async def sync_on_sign_in(db: AsyncSession, user: User) -> None:
     """Existing accounts: make sure they have "user", and admin if newly listed."""
     await _add(db, user.id, USER, None)
-    if _admin_email(user) and await _add(db, user.id, ADMIN, None):
+    if await _admin_email(db, user) and await _add(db, user.id, ADMIN, None):
         db.add(AuditLog(owner_user_id=user.id, actor="system", action="role.granted",
                         target=ADMIN, details={"reason": "ADMIN_EMAILS"}))
 

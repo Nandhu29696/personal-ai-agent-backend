@@ -15,7 +15,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, user_rate_limit
 from app.core.database import get_db
 from app.health import service as health
 from app.health import smart
@@ -677,7 +677,8 @@ class ParseOut(BaseModel):
     used_ai: bool
 
 
-@router.post("/parse", response_model=ParseOut)
+@router.post("/parse", response_model=ParseOut,
+             dependencies=[Depends(user_rate_limit("health_parse", 30, 3600))])
 async def parse_text(body: ParseIn, current: CurrentUser = Depends(get_current_user),
                      db: AsyncSession = Depends(get_db)) -> ParseOut:
     """Plain words -> draft entries. Nothing is saved; the app posts the ones the user keeps."""

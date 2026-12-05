@@ -6,7 +6,7 @@ import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from sqlalchemy import select
@@ -53,11 +53,32 @@ async def get_connection(db: AsyncSession, user_id: uuid.UUID, service: str) -> 
         Connection.service == service))
 
 
+def return_allowed(url: str, prefix: str) -> bool:
+    """Same scheme, host and port as an allowed prefix, and under its path. A plain string
+    prefix would let https://app.example.com.evil.com or https://app.example.com@evil.com
+    through when a prefix is configured without its trailing slash."""
+    try:
+        got, want = urlsplit(url), urlsplit(prefix)
+        got_port, want_port = got.port, want.port
+    except ValueError:
+        return False
+    if got.scheme.lower() != want.scheme.lower() or got.username or got.password:
+        return False
+    if want.scheme.lower() not in {"http", "https"}:
+        # The app's own link scheme (personalaiagent://...): only the app can open it, so
+        # anything under the prefix is fine.
+        return url.startswith(prefix)
+    if (got.hostname or "") != (want.hostname or "") or got_port != want_port:
+        return False
+    base = want.path.rstrip("/")
+    return got.path == base or got.path.startswith(base + "/") or (not base and not got.path)
+
+
 async def start_connect(db: AsyncSession, user_id: uuid.UUID, service: Service,
                         return_to: str) -> str:
     if not is_configured():
         raise NotConfigured
-    if not any(return_to.startswith(p) for p in get_settings().allowed_return_prefixes):
+    if not any(return_allowed(return_to, p) for p in get_settings().allowed_return_prefixes):
         raise BadReturnUrl("return_to is not an allowed app link")
     state = secrets.token_urlsafe(32)
     verifier, challenge = google.new_pkce()

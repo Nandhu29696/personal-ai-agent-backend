@@ -70,3 +70,33 @@ def test_google_scope_spellings_count_the_same() -> None:
         "https://www.googleapis.com/auth/gmail.readonly",
         "https://www.googleapis.com/auth/gmail.compose"])
     assert set(google.SCOPES["gmail"]) <= set(granted)
+
+
+
+@pytest.mark.parametrize(("url", "ok"), [
+    ("https://app.example.com/integrations", True),
+    ("https://app.example.com", True),
+    ("https://app.example.com.evil.com/integrations", False),
+    ("https://app.example.com@evil.com/", False),
+    ("http://app.example.com/integrations", False),
+    ("https://app.example.com:444/integrations", False),
+    ("personalaiagent://integrations", True),
+    ("personalaiagent:/evil", False),
+])
+def test_return_url_must_match_an_allowed_origin(url: str, ok: bool) -> None:
+    from app.integrations.connections import return_allowed
+    prefixes = ["https://app.example.com", "personalaiagent://"]
+    assert any(return_allowed(url, p) for p in prefixes) is ok
+
+
+@pytest.mark.parametrize("column", ["p256dh", "auth", "endpoint", "refresh_token_hash",
+                                    "code_hash"])
+def test_export_leaves_out_keys(column: str) -> None:
+    from app.services.account import _is_secret
+    assert _is_secret(column)
+
+
+@pytest.mark.parametrize("column", ["title", "author", "created_at", "notes"])
+def test_export_keeps_ordinary_columns(column: str) -> None:
+    from app.services.account import _is_secret
+    assert not _is_secret(column)

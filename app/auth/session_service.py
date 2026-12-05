@@ -151,6 +151,17 @@ async def revoke_session(db: AsyncSession, session: AuthSession) -> None:
     await db.commit()
 
 
+async def revoke_by_refresh(db: AsyncSession, raw_refresh: str) -> bool:
+    """Sign out with only the refresh token (the access token may have expired while the app
+    sat idle). Ends that sign-in's whole family. False if the token matches nothing."""
+    session = await db.scalar(
+        select(AuthSession).where(AuthSession.refresh_token_hash == hash_token(raw_refresh)))
+    if session is None:
+        return False
+    await revoke_session(db, session)
+    return True
+
+
 async def revoke_all_sessions(db: AsyncSession, user_id: uuid.UUID) -> None:
     await db.execute(
         update(AuthSession)

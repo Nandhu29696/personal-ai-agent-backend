@@ -27,13 +27,15 @@ from app.models import Base, Connection, User
 from app.models.base import utcnow
 
 _SECRET_MARKERS = ("hash", "token", "secret", "verifier", "cipher", "password")
+# Web Push subscription keys and endpoint: enough to send to the browser, so never exported.
+_SECRET_COLUMNS = {"p256dh", "auth", "endpoint"}
 _OWNER_COLUMNS = ("owner_user_id", "user_id")
 # Shared, non-personal data (news stories) and server bookkeeping aren't the user's data.
 _SKIP_TABLES = {"news_stories", "job_runs", "alembic_version"}
 
 
 def _is_secret(column: str) -> bool:
-    return any(m in column.lower() for m in _SECRET_MARKERS)
+    return column.lower() in _SECRET_COLUMNS or any(m in column.lower() for m in _SECRET_MARKERS)
 
 
 def _plain(value: Any) -> Any:

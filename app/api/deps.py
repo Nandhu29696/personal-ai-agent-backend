@@ -50,6 +50,17 @@ async def get_current_user(
     return CurrentUser(user=user, session=session)
 
 
+async def get_current_user_optional(
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    db: AsyncSession = Depends(get_db),
+) -> CurrentUser | None:
+    """The signed-in user, or None when the access token is missing or no longer valid."""
+    try:
+        return await get_current_user(creds, db)
+    except HTTPException:
+        return None
+
+
 def require_role(name: str):  # type: ignore[no-untyped-def]
     """Dependency: the signed-in user must have this role. Checked on the server, always."""
     from app.auth import roles

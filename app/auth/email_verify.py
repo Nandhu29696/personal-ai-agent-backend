@@ -19,7 +19,6 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import roles
 from app.core.config import get_settings
 from app.core.mailer import send_email
 from app.models import AuditLog, EmailCode, User
@@ -32,11 +31,15 @@ CODE_TTL = timedelta(minutes=15)
 COOLDOWN = timedelta(seconds=60)
 PER_HOUR = 5
 MAX_TRIES = 5
+# Wrong guesses allowed over all codes together. Past this the address can't be confirmed
+# by code any more (an unconfirmed new account is then removed by the clean-up).
+LIFETIME_TRIES = 15
+UNCONFIRMED_GRACE = timedelta(days=7)
 
 
 @dataclass
 class SendResult:
-    status: str  # sent | already | wait | failed
+    status: str  # sent | already | wait | failed | locked
     retry_after: int = 0
 
 
@@ -80,6 +83,9 @@ async def send_code(db: AsyncSession, user: User, now: datetime | None = None) -
         return SendResult("already")
     user_id, email = user.id, user.email
     row, is_new = await _claim(db, user_id, now)
+    if row.failed_total >= LIFETIME_TRIES:
+        await db.commit()  # releases the lock; a rollback would expire `user`
+        return SendResult("locked")
     if not is_new:
         wait = row.sent_at + COOLDOWN - now
         if wait > timedelta(0):
@@ -112,6 +118,11 @@ async def send_code(db: AsyncSession, user: User, now: datetime | None = None) -
     except (aiosmtplib.SMTPException, OSError) as exc:
         log.warning("verify_email_send_failed", error=type(exc).__name__)
         return SendResult("failed", int(COOLDOWN.total_seconds()))
+    if user.password_hash and user.unconfirmed_delete_after is None:
+        # The week to confirm starts once a code has really gone out, so a mail outage
+        # never costs anyone their account.
+        user.unconfirmed_delete_after = now + UNCONFIRMED_GRACE
+        await db.commit()
     return SendResult("sent", int(COOLDOWN.total_seconds()))
 
 
@@ -129,19 +140,22 @@ async def verify(db: AsyncSession, user: User, code: str,
     if row is None or not row.code_hash or row.expires_at <= now:
         await db.commit()  # releases the lock; a rollback would expire `user`
         return VerifyResult("expired")
-    if row.attempts >= MAX_TRIES:
+    if row.attempts >= MAX_TRIES or row.failed_total >= LIFETIME_TRIES:
         await db.commit()  # releases the lock; a rollback would expire `user`
         return VerifyResult("locked")
     if not hmac.compare_digest(row.code_hash, _hash(user_id, code.strip())):
         row.attempts += 1
-        left = MAX_TRIES - row.attempts
+        row.failed_total += 1
+        left = 0 if row.failed_total >= LIFETIME_TRIES else MAX_TRIES - row.attempts
         await db.commit()
         return VerifyResult("wrong" if left else "locked", left)
 
     await db.delete(row)
     user.email_verified = True
+    user.unconfirmed_delete_after = None
     db.add(AuditLog(owner_user_id=user_id, actor="user", action="email.verified",
                     target=None, details={}))
-    await roles.sync_on_sign_in(db, user)  # an admin address only counts once it's proven
+    # No admin from ADMIN_EMAILS here: a 6-digit code is too weak a proof for that. The list
+    # applies to Google sign-in only (see roles).
     await db.commit()
     return VerifyResult("verified")

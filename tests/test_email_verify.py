@@ -146,15 +146,40 @@ async def test_codes_expire_after_15_minutes(
                 ).status == "verified"
 
 
-async def test_listed_admin_address_gets_admin_once_confirmed(
+async def test_a_confirmed_password_account_never_gets_admin_from_the_list(
         client: AsyncClient, outbox: list[EmailMessage], monkeypatch) -> None:
+    # A 6-digit code is too weak a proof for admin; the list is for Google sign-in only.
     monkeypatch.setattr(get_settings(), "admin_emails", ["boss@example.com"])
     h = await _register(client, "boss@example.com")
-    assert (await client.get("/api/v1/admin/users", headers=h)).status_code == 403
     res = await client.post("/api/v1/auth/email/verify", headers=h,
                             json={"code": _code(outbox[0])})
-    assert res.status_code == 200 and res.json()["roles"] == ["admin", "user"]
-    assert (await client.get("/api/v1/admin/users", headers=h)).status_code == 200
+    assert res.status_code == 200 and res.json()["roles"] == ["user"]
+    login = await client.post("/api/v1/auth/login",
+                              json={"email": "boss@example.com", "password": PASSWORD})
+    assert login.json()["user"]["roles"] == ["user"]
+    assert (await client.get("/api/v1/admin/users", headers=h)).status_code == 403
+
+
+async def test_wrong_codes_are_capped_across_resends(
+        db_session_factory, outbox: list[EmailMessage]) -> None:
+    now = utcnow()
+    async with db_session_factory() as db:
+        user = User(email="sam@example.com", password_hash="x")
+        db.add(user)
+        await db.commit()
+        results = []
+        for i in range(4):  # resending gives a fresh 5 tries, but not past the lifetime cap
+            await email_verify.send_code(db, user, now + timedelta(minutes=2 * i))
+            code = _code(outbox[-1])
+            wrong = "000000" if code != "000000" else "111111"
+            for _ in range(5):
+                results.append((await email_verify.verify(
+                    db, user, wrong, now + timedelta(minutes=2 * i)) ).status)
+        assert results.count("wrong") + results.count("locked") == 20
+        assert results[14] == "locked" and set(results[15:]) == {"locked"}
+        later = now + timedelta(minutes=10)
+        assert (await email_verify.send_code(db, user, later)).status == "locked"
+        assert (await email_verify.verify(db, user, _code(outbox[-1]), later)).status == "locked"
 
 
 async def test_email_alerts_wait_for_a_confirmed_address(outbox: list[EmailMessage]) -> None:
@@ -167,20 +192,45 @@ async def test_email_alerts_wait_for_a_confirmed_address(outbox: list[EmailMessa
     assert [m["To"] for m in outbox] == ["sam@example.com"]
 
 
-async def test_unconfirmed_password_accounts_go_after_a_week(db_session_factory,
-                                                             monkeypatch) -> None:
+async def test_sign_up_starts_the_week_to_confirm_once_a_code_is_sent(
+        client: AsyncClient, outbox: list[EmailMessage], db_session_factory) -> None:
+    await _register(client)
+    async with db_session_factory() as db:
+        user = await db.scalar(select(User))
+        assert user.unconfirmed_delete_after is not None
+        assert timedelta(days=6) < user.unconfirmed_delete_after - utcnow() <= timedelta(days=7)
+
+
+async def test_no_deadline_when_the_code_email_failed(client: AsyncClient,
+                                                      db_session_factory) -> None:
+    await _register(client)  # conftest's mail server is a closed port
+    async with db_session_factory() as db:
+        assert (await db.scalar(select(User))).unconfirmed_delete_after is None
+
+
+async def test_only_new_unused_unconfirmed_accounts_are_removed(db_session_factory,
+                                                               monkeypatch) -> None:
     now = utcnow()
-    old = now - timedelta(days=8)
+    old = now - timedelta(days=30)
+    passed = now - timedelta(hours=1)
     monkeypatch.setattr(retention, "_last_run", [])
     async with db_session_factory() as db:
         db.add_all([
-            User(email="gone@example.com", password_hash="x", created_at=old),
-            User(email="new@example.com", password_hash="x", created_at=now - timedelta(days=2)),
+            User(email="gone@example.com", password_hash="x", created_at=old,
+                 unconfirmed_delete_after=passed),
+            # From before email verification: no deadline, never removed.
+            User(email="legacy@example.com", password_hash="x", created_at=old),
+            # Still inside its week.
+            User(email="new@example.com", password_hash="x", created_at=now,
+                 unconfirmed_delete_after=now + timedelta(days=6)),
+            # Deadline passed but in use this week.
+            User(email="active@example.com", password_hash="x", created_at=old,
+                 unconfirmed_delete_after=passed, last_login_at=now - timedelta(days=1)),
             User(email="kept@example.com", password_hash="x", email_verified=True,
-                 created_at=old),
-            User(email="google@example.com", password_hash=None, created_at=old),
+                 created_at=old, unconfirmed_delete_after=passed),
         ])
-        boss = User(email="boss@example.com", password_hash="x", created_at=old)
+        boss = User(email="boss@example.com", password_hash="x", created_at=old,
+                    unconfirmed_delete_after=passed)
         db.add(boss)
         await db.flush()
         await roles.grant(db, boss, roles.ADMIN, None)
@@ -188,5 +238,5 @@ async def test_unconfirmed_password_accounts_go_after_a_week(db_session_factory,
 
         await retention.prune(db, now)
         left = set((await db.scalars(select(User.email))).all())
-    assert left == {"new@example.com", "kept@example.com", "google@example.com",
-                    "boss@example.com"}
+    assert left == {"legacy@example.com", "new@example.com", "active@example.com",
+                    "kept@example.com", "boss@example.com"}

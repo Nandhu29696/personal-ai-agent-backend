@@ -66,6 +66,11 @@ async def test_lockout_after_five_failures(client: AsyncClient) -> None:
     locked = await client.post("/api/v1/auth/login",
                                json={"email": "priya@example.com", "password": GOOD})
     assert locked.status_code == 401 and "Too many attempts" in locked.json()["detail"]
+    # A wrong password on a locked account looks like any failed sign-in: no hint the
+    # account exists.
+    probe = await client.post("/api/v1/auth/login",
+                              json={"email": "priya@example.com", "password": "wrong-pass-2"})
+    assert probe.json() == {"detail": "Email or password is incorrect"}
 
 
 async def test_duplicate_and_weak_registration(client: AsyncClient) -> None:
@@ -106,3 +111,28 @@ async def test_change_password_signs_out_other_devices(client: AsyncClient) -> N
     old = await client.post("/api/v1/auth/login",
                             json={"email": "priya@example.com", "password": GOOD})
     assert old.status_code == 401
+
+
+async def test_sign_out_works_after_the_access_token_expired(client: AsyncClient) -> None:
+    pair = (await _register(client)).json()
+    # An idle app: no usable access token, only the refresh token.
+    res = await client.post("/api/v1/auth/logout", headers={"Authorization": "Bearer expired"},
+                            json={"refresh_token": pair["refresh_token"]})
+    assert res.status_code == 204
+    again = await client.post("/api/v1/auth/refresh", json={"refresh_token": pair["refresh_token"]})
+    assert again.status_code == 401
+    # The old access token is dead too: its session was ended.
+    me = await client.get("/api/v1/me", headers={"Authorization": f"Bearer {pair['access_token']}"})
+    assert me.status_code == 401
+
+
+async def test_web_sign_out_with_only_the_cookie_clears_it(client: AsyncClient) -> None:
+    web = {"X-Client": "web"}
+    res = await client.post("/api/v1/auth/register", headers=web, json={
+        "email": "priya@example.com", "password": GOOD, "display_name": "Priya"})
+    assert res.status_code == 201
+    out = await client.post("/api/v1/auth/logout", headers=web)
+    assert out.status_code == 204
+    assert "max-age=0" in out.headers.get("set-cookie", "").lower() \
+        or "expires=" in out.headers.get("set-cookie", "").lower()
+    assert (await client.post("/api/v1/auth/refresh", headers=web)).status_code == 401

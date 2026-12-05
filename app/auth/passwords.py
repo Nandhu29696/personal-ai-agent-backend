@@ -87,6 +87,9 @@ async def register(db: AsyncSession, email: str, password: str, display_name: st
     return user
 
 
+LOCKED = "Too many attempts. Try again in a few minutes."
+
+
 async def authenticate(db: AsyncSession, email: str, password: str) -> User:
     now = utcnow()
     identity = await db.scalar(select(OAuthIdentity).where(
@@ -96,10 +99,14 @@ async def authenticate(db: AsyncSession, email: str, password: str) -> User:
     if user is None or user.password_hash is None:
         await _verify(_DUMMY_HASH, password)  # same cost as a real check
         raise AuthError(LOGIN_FAILED)
-    if user.locked_until and user.locked_until > now:
-        raise AuthError("Too many attempts. Try again in a few minutes.")
+    locked = bool(user.locked_until and user.locked_until > now)
+    correct = await _verify(user.password_hash, password)  # always, so timing says nothing
+    if locked:
+        # Only someone with the right password learns the account is locked; to anyone
+        # else it looks like any other failed sign-in (no hint that the account exists).
+        raise AuthError(LOCKED if correct else LOGIN_FAILED)
 
-    if not await _verify(user.password_hash, password):
+    if not correct:
         user.failed_login_attempts += 1
         if user.failed_login_attempts >= MAX_FAILED:
             user.locked_until = now + LOCK_FOR

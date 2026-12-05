@@ -25,6 +25,9 @@ class User(Base):
     # Email + password sign-in (Argon2id). Empty for Google-only accounts.
     password_hash: Mapped[str | None] = mapped_column(String(255))
     password_changed_at: Mapped[datetime | None]
+    # Set when the first email code is sent to a new, unconfirmed password account. Accounts
+    # made before email verification existed have none, so the clean-up never touches them.
+    unconfirmed_delete_after: Mapped[datetime | None]
     failed_login_attempts: Mapped[int] = mapped_column(default=0, server_default=text("0"))
     locked_until: Mapped[datetime | None]
 
@@ -140,6 +143,8 @@ class EmailCode(Base):
     code_hash: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime]
     attempts: Mapped[int] = mapped_column(default=0, server_default=text("0"))
+    # Wrong guesses over every code ever sent; a resend doesn't reset it.
+    failed_total: Mapped[int] = mapped_column(default=0, server_default=text("0"))
     sent_at: Mapped[datetime] = mapped_column(default=utcnow)
     # Sends in the current hour, for the resend limit.
     sends_this_hour: Mapped[int] = mapped_column(default=1, server_default=text("1"))

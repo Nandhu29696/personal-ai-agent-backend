@@ -6,12 +6,18 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user, user_rate_limit
+from app.api.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_optional,
+    user_rate_limit,
+)
 from app.auth import email_verify, google_oidc, passwords, roles, web_cookie
 from app.auth.errors import AuthError
 from app.auth.session_service import (
     IssuedTokens,
     revoke_all_sessions,
+    revoke_by_refresh,
     revoke_session,
     rotate_session,
     start_session,
@@ -185,12 +191,21 @@ async def refresh(request: Request, response: Response, body: RefreshRequest | N
         raise _unauthorized(exc) from exc
 
 
-@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT,
+             dependencies=[Depends(rate_limit("logout", 30, 60))])
 async def logout(
-    response: Response, current: CurrentUser = Depends(get_current_user),
+    request: Request, response: Response, body: RefreshRequest | None = None,
+    current: CurrentUser | None = Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    await revoke_session(db, current.session)
+    """Sign this device out. Works even after the access token has expired (an idle tab on a
+    shared computer): the refresh token, from the body or the web cookie, is enough. The
+    cookie is always cleared, so the browser can't sign back in on its own."""
+    raw = (body.refresh_token if body else None) or web_cookie.read_refresh(request)
+    if current is not None:
+        await revoke_session(db, current.session)
+    elif raw:
+        await revoke_by_refresh(db, raw)
     web_cookie.clear_refresh(response)
 
 
@@ -213,6 +228,9 @@ async def send_email_code(current: CurrentUser = Depends(get_current_user),
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
                             "A code was sent recently. Try again shortly.",
                             headers={"Retry-After": str(result.retry_after)})
+    if result.status == "locked":
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "Too many wrong codes. This address can't be confirmed by code now.")
     if result.status == "failed":
         raise HTTPException(status.HTTP_502_BAD_GATEWAY,
                             "We couldn't send the email just now. Try again in a minute.")

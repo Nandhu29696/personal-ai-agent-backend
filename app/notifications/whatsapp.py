@@ -7,14 +7,16 @@ two, each with one body variable {{1}}:
 A number is only messaged after its owner proves it with a code (explicit opt-in).
 """
 
+import hashlib
+import hmac
 import re
 import secrets
+import uuid
 from datetime import datetime, timedelta
 
 import httpx
 
 from app.core.config import get_settings
-from app.core.security import hash_token
 from app.services import usage
 
 transport: httpx.AsyncBaseTransport | None = None
@@ -45,9 +47,15 @@ def mask(phone: str | None) -> str | None:
     return f"{phone[:3]} •••• {phone[-4:]}" if phone else None
 
 
-def new_code() -> tuple[str, str]:
+def code_hash(user_id: uuid.UUID, code: str) -> str:
+    """Keyed and per-user, so a leaked database can't be turned back into codes."""
+    key = get_settings().jwt_signing_key.encode()
+    return hmac.new(key, f"whatsapp-code:{user_id}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def new_code(user_id: uuid.UUID) -> tuple[str, str]:
     code = f"{secrets.randbelow(1_000_000):06d}"
-    return code, hash_token(code)
+    return code, code_hash(user_id, code)
 
 
 def code_expiry(now: datetime) -> datetime:
