@@ -201,6 +201,12 @@ class Settings(BaseSettings):
     llm_model_fast: str = ""
     llm_model_general: str = ""
     llm_timeout_seconds: int = 45
+    # The chat assistant calls tools, which needs a capable model. Empty: the general model.
+    llm_model_assistant: str = ""
+    # Messages one user can send the assistant per day (each one may make several model calls).
+    assistant_daily_messages: int = 200
+    # Conversations untouched for this long are deleted.
+    assistant_retention_days: int = 90
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod

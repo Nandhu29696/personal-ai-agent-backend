@@ -7,6 +7,7 @@ from app.api.v1 import (
     approvals,
     assistant,
     auth,
+    chat,
     email,
     health,
     integrations,
@@ -32,5 +33,6 @@ router.include_router(news.router)
 router.include_router(travel.router)
 router.include_router(health.router)
 router.include_router(assistant.router)
+router.include_router(chat.router)
 router.include_router(admin.router)
 router.include_router(admin_usage.router)

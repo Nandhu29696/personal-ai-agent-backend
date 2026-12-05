@@ -6,8 +6,12 @@ with the validation error, then LLMError. Only token counts are logged, never co
 """
 
 import json
+import re
 import time
-from typing import Literal
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -16,7 +20,7 @@ from app.core.config import get_settings
 from app.core.logging import log
 from app.services import usage
 
-Profile = Literal["fast", "general"]
+Profile = Literal["fast", "general", "assistant"]
 
 transport: httpx.AsyncBaseTransport | None = None  # tests swap in a MockTransport
 
@@ -31,7 +35,8 @@ class LLMError(Exception):
 
 def _model(profile: Profile) -> str:
     s = get_settings()
-    model = s.llm_model_fast if profile == "fast" else s.llm_model_general
+    model = {"fast": s.llm_model_fast, "general": s.llm_model_general,
+             "assistant": s.llm_model_assistant}[profile]
     return model or s.llm_model_general or s.llm_model_fast
 
 
@@ -122,3 +127,130 @@ def untrusted_rule(tag: str) -> str:
 
 
 UNTRUSTED_RULE = untrusted_rule("email")
+
+
+# --- Chat with tools (the assistant) -------------------------------------------------------
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: str  # JSON text, as the model wrote it
+
+
+@dataclass
+class ChatReply:
+    """The end of one model call: its whole text and any tools it asked for."""
+
+    text: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+
+
+# Small models (Llama 3.x on Ollama) often write a tool call as JSON text instead of using the
+# tool_calls field. Text that starts like that is held back and checked before it is shown.
+_MAYBE_CALL = ("{", "[", "```", "<|python_tag|>", "<tool_call>")
+
+
+def _inline_tool_calls(text: str, names: set[str]) -> list[ToolCall]:
+    """Tool calls written as text: {"name": ..., "parameters": {...}}, a list of them, or the
+    {"function": {...}} shape. Only names of offered tools count."""
+    body = _strip_fences(text.replace("<|python_tag|>", ""))
+    body = re.sub(r"</?tool_call>", "", body).strip()
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return []
+    items = parsed if isinstance(parsed, list) else [parsed]
+    calls = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("function"), dict):
+            item = item["function"]
+        if not isinstance(item, dict) or item.get("name") not in names:
+            return []
+        name = item["name"]
+        args = item.get("parameters", item.get("arguments", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args or "{}")
+            except ValueError:
+                return []
+        calls.append(ToolCall(f"call_{uuid.uuid4().hex[:12]}", name, json.dumps(args or {})))
+    return calls
+
+
+async def chat_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
+                      agent: str | None = None) -> AsyncIterator[str | ChatReply]:
+    """One model call with tools. Yields pieces of the reply text as they arrive, then the
+    ChatReply. Raises LLMNotConfigured or LLMError."""
+    if not is_configured("assistant"):
+        raise LLMNotConfigured
+    s = get_settings()
+    model = _model("assistant")
+    headers = {"Content-Type": "application/json"}
+    if s.llm_api_key:
+        headers["Authorization"] = f"Bearer {s.llm_api_key}"
+    body: dict[str, Any] = {"model": model, "messages": messages, "temperature": 0.3,
+                            "stream": True, "stream_options": {"include_usage": True}}
+    if tools:
+        body["tools"] = tools
+    names = {t["function"]["name"] for t in tools}
+
+    text, held, tokens = "", True, {}
+    calls: dict[int, dict[str, str]] = {}
+    started = time.monotonic()
+    status = None
+    try:
+        async with httpx.AsyncClient(timeout=s.llm_timeout_seconds, transport=transport) as c:
+            async with c.stream("POST", f"{s.llm_base_url.rstrip('/')}/chat/completions",
+                                headers=headers, json=body) as res:
+                status = res.status_code
+                res.raise_for_status()
+                async for line in res.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = json.loads(data)
+                    tokens = chunk.get("usage") or tokens
+                    for choice in chunk.get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        for tc in delta.get("tool_calls") or []:
+                            slot = calls.setdefault(tc.get("index", len(calls)),
+                                                    {"id": "", "name": "", "arguments": ""})
+                            fn = tc.get("function") or {}
+                            slot["id"] = tc.get("id") or slot["id"]
+                            slot["name"] += fn.get("name") or ""
+                            args = fn.get("arguments")
+                            slot["arguments"] += (args if isinstance(args, str)
+                                                  else json.dumps(args) if args else "")
+                        piece = delta.get("content") or ""
+                        if not piece:
+                            continue
+                        text += piece
+                        if held and text.strip() and not text.lstrip().startswith(_MAYBE_CALL):
+                            held = False
+                            yield text
+                        elif not held:
+                            yield piece
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        await usage.record("llm", ok=False, operation="chat", agent=agent, model=model,
+                           http_status=status,
+                           latency_ms=int((time.monotonic() - started) * 1000))
+        raise LLMError(f"Model request failed: {type(exc).__name__}") from exc
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    log.info("llm_chat", prompt_tokens=tokens.get("prompt_tokens"),
+             completion_tokens=tokens.get("completion_tokens"), latency_ms=latency_ms)
+    await usage.record("llm", ok=True, operation="chat", agent=agent, model=model,
+                       http_status=status, latency_ms=latency_ms,
+                       prompt_tokens=tokens.get("prompt_tokens"),
+                       completion_tokens=tokens.get("completion_tokens"))
+
+    found = [ToolCall(c["id"] or f"call_{uuid.uuid4().hex[:12]}", c["name"],
+                      c["arguments"] or "{}") for _, c in sorted(calls.items())]
+    if not found and held and text.strip():
+        found = _inline_tool_calls(text, names)
+        if not found:
+            yield text  # it looked like JSON but wasn't a tool call: show it after all
+    yield ChatReply("" if found and held else text, found)

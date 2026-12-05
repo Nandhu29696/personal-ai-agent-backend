@@ -41,7 +41,8 @@ JOB_AGENTS = {
     "reminders": "task", "calendar": "task", "weather": "weather", "climate_watch": "weather",
     "gmail": "email", "news_refresh": "news",
     "news_digest": "news", "travel": "travel", "health": "health", "health_week": "health",
-    "rules": "assistant", "brief": "assistant", "deliver": "notification",
+    "rules": "assistant", "brief": "assistant", "assistant_prune": "assistant",
+    "deliver": "notification",
 }
 
 

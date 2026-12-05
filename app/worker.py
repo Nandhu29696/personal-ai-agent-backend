@@ -18,6 +18,7 @@ from datetime import datetime
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.assistant import engine as assistant_engine
 from app.assistant.brief import briefs_due
 from app.assistant.rules import rules_due
 from app.core.config import get_settings
@@ -209,6 +210,7 @@ async def tick() -> dict[str, int]:
         "briefs_sent": await _job("brief", briefs_due),
         "notifications_processed": await _job("deliver", deliver_due_notifications),
         "usage_pruned": await _job("usage_prune", _prune_usage),
+        "conversations_pruned": await _job("assistant_prune", assistant_engine.prune),
     }
 
 
