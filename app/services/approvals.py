@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AutonomyLevel, ProposedAction
 from app.core.config import get_settings
+from app.core.logging import log
 from app.models import ActionExecution, Approval, AuditLog, Reminder, Task
 from app.models.base import utcnow
 from app.services import usage
@@ -192,20 +193,30 @@ async def approve(
     if existing is not None:
         return approval, existing
 
+    # Claim it before doing anything: an action may commit part-way (a Google token refresh
+    # does), which would release the row lock, and a second tap must then see it's taken
+    # rather than run it again.
     approval.decided_at = now
+    approval.status = "executing"
+    aid, agent, action_type, payload = (approval.id, approval.agent, approval.action_type,
+                                        approval.payload)
+    await db.commit()
     try:
         # Count any outside calls the action makes against the agent that proposed it.
-        with usage.acting_as(approval.agent):
-            async with db.begin_nested():
-                result = await EXECUTORS[approval.action_type](db, user_id, approval.id,
-                                                               approval.payload)
-        approval.status = "executed"
-        execution = ActionExecution(approval_id=approval.id, idempotency_key=key,
-                                    status="succeeded", result=result)
+        with usage.acting_as(agent):
+            result = await EXECUTORS[action_type](db, user_id, aid, payload)
+        status, outcome = "executed", ("succeeded", result)
     except (ApprovalError, ValidationError) as exc:
-        approval.status = "failed"
-        execution = ActionExecution(approval_id=approval.id, idempotency_key=key,
-                                    status="failed", result={"error": str(exc)})
+        await db.rollback()  # nothing half-done is kept
+        status, outcome = "failed", ("failed", {"error": str(exc)})
+    except Exception:
+        await db.rollback()
+        log.exception("approval_action_failed", action=action_type)
+        status, outcome = "failed", ("failed", {"error": "Something went wrong doing this."})
+    approval = await db.get_one(Approval, aid)
+    approval.status = status
+    execution = ActionExecution(approval_id=aid, idempotency_key=key, status=outcome[0],
+                                result=outcome[1])
     db.add(execution)
     db.add(AuditLog(owner_user_id=user_id, actor="user", action=f"approval.{approval.status}",
                     target=approval.action_type, details={"approval_id": str(approval.id)}))

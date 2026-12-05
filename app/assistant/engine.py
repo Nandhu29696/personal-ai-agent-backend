@@ -119,8 +119,20 @@ async def _history(db: AsyncSession, conversation_id: uuid.UUID) -> list[dict[st
     # Start at a user message, so no tool result is cut off from the call that asked for it.
     while rows and rows[0].role != "user":
         rows.pop(0)
-    return [_for_model(m) for m in rows]
+    out = [_for_model(m) for m in rows]
+    # A turn cut short (the user closed the chat mid-answer) can leave tool calls without
+    # results; most model servers refuse that, which would break every later message here.
+    answered = {m["tool_call_id"] for m in out if m["role"] == "tool"}
+    for i, m in enumerate(out):
+        if m.get("tool_calls"):
+            calls = [c for c in m["tool_calls"] if c.get("id") in answered]
+            out[i] = {k: v for k, v in m.items() if k != "tool_calls"} | (
+                {"tool_calls": calls} if calls else {})
+    return [m for m in out if m["role"] != "assistant" or m.get("content") or m.get("tool_calls")]
 
+
+# The changes the chat may make without an approval card.
+CHAT_DIRECT = frozenset({"task.create", "task.complete", "health.log"})
 
 NOT_IN_YOUR_WORDS = ("This chat has text from other people in it (email, news or calendar), so "
                      "I only make changes you ask for in your own words. Tell me exactly what "
@@ -143,10 +155,12 @@ async def _run_tool(ctx: ToolContext, call: llm.ToolCall, offered: dict[str, Too
     if tool is None:
         return ToolResult({"error": f"There is no tool called {call.name}."}), False
     if tool.action is not None:
-        # Changes follow the approval engine's policy, never the model's say-so: only actions
-        # allowed at the "act" level run straight from the chat.
+        # Only the user's own records change straight from the chat, and only actions named
+        # here: anything else (reminders, email drafts, plans) goes through Approvals, even
+        # if a tool for it is added later.
         needed = approvals.POLICY.get(tool.action)
-        if (tool.action in approvals.BLOCKED or needed is None
+        if (tool.action not in CHAT_DIRECT or tool.action in approvals.BLOCKED
+                or needed is None
                 or needed not in (AutonomyLevel.L0_READ, AutonomyLevel.L1_DRAFT,
                                   AutonomyLevel.L2_ACT)):
             return ToolResult({"error": "That needs your approval in the app; it can't be "

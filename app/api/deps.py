@@ -1,5 +1,6 @@
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -58,3 +59,12 @@ def require_role(name: str):  # type: ignore[no-untyped-def]
         return current
 
     return dependency
+
+
+def reject_nulls_for_required(model: type, changes: dict[str, Any]) -> None:
+    """A PATCH/PUT sending null for a column that can't be empty gets a 422, not a 500."""
+    columns = model.__table__.c  # type: ignore[attr-defined]
+    bad = [f for f, v in changes.items() if v is None and f in columns and not columns[f].nullable]
+    if bad:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"{', '.join(bad)} can't be empty")

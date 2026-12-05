@@ -318,3 +318,63 @@ async def test_task_agent_answers_through_supervisor(client: AsyncClient) -> Non
     assert task_result["agent"] == "task" and task_result["status"] == "ok"
     assert "Send Q1 slides" in task_result["summary"]
 
+
+
+async def test_an_action_that_commits_midway_still_runs_once(client: AsyncClient,
+                                                             monkeypatch) -> None:
+    """An action may commit part-way (a Google token refresh does). A second approve arriving
+    then must see the approval is taken, not run the action again."""
+    from app.services import approvals  # noqa: PLC0415
+    h = await _login(client)
+    task = await _task(client, h)
+    approval = (await client.post(f"/api/v1/tasks/{task['id']}/remind", headers=h,
+                                  json={})).json()
+    url = f"/api/v1/approvals/{approval['id']}/approve"
+    body = {"payload_hash": approval["payload_hash"]}
+    real = approvals.EXECUTORS["reminder.create"]
+    seen: list[int] = []
+
+    async def commits_then_retried(db, user_id, approval_id, payload):  # type: ignore[no-untyped-def]
+        await db.commit()  # like a token refresh
+        if not seen:
+            seen.append(1)
+            # The double tap lands while the first is still running.
+            seen.append((await client.post(url, headers=h, json=body)).status_code)
+        return await real(db, user_id, approval_id, payload)
+
+    monkeypatch.setitem(approvals.EXECUTORS, "reminder.create", commits_then_retried)
+    ok = await client.post(url, headers=h, json=body)
+    assert ok.status_code == 200 and ok.json()["approval"]["status"] == "executed"
+    assert seen == [1, 409]
+    assert len((await client.get("/api/v1/reminders", headers=h)).json()) == 1
+
+
+async def test_an_action_that_crashes_is_marked_failed(client: AsyncClient,
+                                                       monkeypatch) -> None:
+    from app.services import approvals  # noqa: PLC0415
+    h = await _login(client)
+    task = await _task(client, h)
+    approval = (await client.post(f"/api/v1/tasks/{task['id']}/remind", headers=h,
+                                  json={})).json()
+
+    async def crashes(*_a):  # type: ignore[no-untyped-def]
+        raise RuntimeError("boom")
+
+    monkeypatch.setitem(approvals.EXECUTORS, "reminder.create", crashes)
+    res = await client.post(f"/api/v1/approvals/{approval['id']}/approve", headers=h,
+                            json={"payload_hash": approval["payload_hash"]})
+    assert res.status_code == 200 and res.json()["approval"]["status"] == "failed"
+    assert res.json()["execution_status"] == "failed"
+    assert (await client.get("/api/v1/reminders", headers=h)).json() == []
+
+
+async def test_null_for_a_required_field_is_a_clear_error(client: AsyncClient) -> None:
+    h = await _login(client)
+    task = await _task(client, h)
+    res = await client.patch(f"/api/v1/tasks/{task['id']}", headers=h, json={"title": None})
+    assert res.status_code == 422 and "title" in res.text
+    cleared = await client.patch(f"/api/v1/tasks/{task['id']}", headers=h, json={"due_at": None})
+    assert cleared.status_code == 200  # a due date can be cleared
+    prefs = await client.put("/api/v1/notifications/preferences", headers=h,
+                             json={"push_enabled": None})
+    assert prefs.status_code == 422

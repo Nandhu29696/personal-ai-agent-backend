@@ -515,3 +515,42 @@ def test_outside_text_cannot_close_the_data_wrapper() -> None:
 def test_health_change_must_be_in_the_users_words(kind: str, said: str, ok: bool) -> None:
     from app.assistant.tools import LogHealthArgs, _health_said  # noqa: PLC0415
     assert _health_said(LogHealthArgs(kind=kind, amount=1), said) is ok
+
+
+async def test_only_listed_changes_run_from_chat(client: AsyncClient, model: FakeModel,
+                                                 monkeypatch) -> None:
+    """A tool for an approval-gated action (here: pretend add_task saves an email draft)
+    is refused from chat even though the policy level would allow it."""
+    import dataclasses  # noqa: PLC0415
+
+    from app.assistant import tools  # noqa: PLC0415
+    patched = [dataclasses.replace(t, action="email.draft.save") if t.name == "add_task" else t
+               for t in tools.TOOLS]
+    monkeypatch.setattr(tools, "TOOLS", patched)
+    h = await _login(client)
+    model.replies = [tool_reply("add_task", {"title": "Buy milk"}), text_reply("I can't.")]
+    await _chat(client, h, "Add buy milk")
+    assert "needs your approval" in model.requests[1]["messages"][-1]["content"]
+    assert (await client.get("/api/v1/tasks?view=all", headers=h)).json() == []
+
+
+async def test_a_turn_cut_short_does_not_break_the_conversation(
+        client: AsyncClient, model: FakeModel, db_session_factory) -> None:
+    h = await _login(client)
+    conv = (await _chat(client, h, "What's due?"))[0]["conversation_id"]
+    # As if the user closed the chat after the model asked for a tool, before it ran.
+    async with db_session_factory() as db:
+        user = await db.scalar(select(User))
+        db.add(AssistantMessage(conversation_id=conv, owner_user_id=user.id, role="user",
+                                content="And tomorrow?", created_at=datetime.now(UTC)))
+        db.add(AssistantMessage(
+            conversation_id=conv, owner_user_id=user.id, role="assistant", content="",
+            tool_calls=[{"id": "lost", "type": "function",
+                         "function": {"name": "get_agenda", "arguments": "{}"}}],
+            created_at=datetime.now(UTC) + timedelta(microseconds=5)))
+        await db.commit()
+    await _chat(client, h, "Hello again, anything urgent?", conv)
+    sent = model.requests[-1]["messages"]
+    assert not any(m.get("tool_calls") for m in sent)  # the unanswered call is left out
+    assert [m["content"] for m in sent if m["role"] == "user"][-2:] == [
+        "And tomorrow?", "Hello again, anything urgent?"]

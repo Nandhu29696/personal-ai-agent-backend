@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.specialists import TaskAgent
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, reject_nulls_for_required
 from app.core.database import get_db
 from app.core.logging import log
 from app.integrations import calendar_sync
@@ -95,6 +95,7 @@ async def update_task(
     task = await _task_or_404(db, current.user.id, task_id)
     changes = body.model_dump(exclude_unset=True)
     done = changes.pop("done", None)
+    reject_nulls_for_required(Task, changes)
     for field, value in changes.items():
         setattr(task, field, value)
     if done is not None:

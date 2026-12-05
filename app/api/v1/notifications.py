@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, reject_nulls_for_required
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
@@ -71,6 +71,7 @@ async def update_preferences(
 ) -> PreferencesOut:
     prefs = await get_preferences(db, current.user.id)
     changes = body.model_dump(exclude_unset=True)
+    reject_nulls_for_required(NotificationPreference, changes)
     if changes.get("whatsapp_enabled") and prefs.whatsapp_verified_at is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Verify your WhatsApp number first")
     for field, value in changes.items():
