@@ -1,12 +1,13 @@
 import uuid
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
-from app.auth import google_oidc, passwords, roles, web_cookie
+from app.api.deps import CurrentUser, get_current_user, user_rate_limit
+from app.auth import email_verify, google_oidc, passwords, roles, web_cookie
 from app.auth.errors import AuthError
 from app.auth.session_service import (
     IssuedTokens,
@@ -28,10 +29,13 @@ from app.schemas.auth import (
     LoginRequest,
     RefreshRequest,
     RegisterRequest,
+    SendCodeOut,
     TokenPair,
     UserOut,
+    VerifyEmailRequest,
 )
 
+log = structlog.get_logger()
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
@@ -98,7 +102,14 @@ async def register(body: RegisterRequest, request: Request, response: Response,
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     except AuthError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-    return await _signed_in(db, user, body.device_label, request, response)
+    pair = await _signed_in(db, user, body.device_label, request, response)
+    # Best effort: a mail problem mustn't stop the sign-up. The app can resend.
+    try:
+        await email_verify.send_code(db, user)
+    except Exception as exc:  # noqa: BLE001
+        await db.rollback()
+        log.warning("verify_code_on_register_failed", error=type(exc).__name__)
+    return pair
 
 
 @router.post("/login", response_model=TokenPair,
@@ -190,3 +201,39 @@ async def logout_all(
 ) -> None:
     await revoke_all_sessions(db, current.user.id)
     web_cookie.clear_refresh(response)
+
+
+@router.post("/email/code", response_model=SendCodeOut,
+             dependencies=[Depends(user_rate_limit("email-code", 10, 3600))])
+async def send_email_code(current: CurrentUser = Depends(get_current_user),
+                          db: AsyncSession = Depends(get_db)) -> SendCodeOut:
+    """Email a 6-digit code to the account's address."""
+    result = await email_verify.send_code(db, current.user)
+    if result.status == "wait":
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                            "A code was sent recently. Try again shortly.",
+                            headers={"Retry-After": str(result.retry_after)})
+    if result.status == "failed":
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+                            "We couldn't send the email just now. Try again in a minute.")
+    return SendCodeOut(status=result.status, retry_after=result.retry_after)
+
+
+@router.post("/email/verify", response_model=UserOut,
+             dependencies=[Depends(user_rate_limit("email-verify", 20, 3600))])
+async def verify_email(body: VerifyEmailRequest,
+                       current: CurrentUser = Depends(get_current_user),
+                       db: AsyncSession = Depends(get_db)) -> UserOut:
+    """Check the emailed code. On success the account's address counts as proven."""
+    result = await email_verify.verify(db, current.user, body.code)
+    if result.status == "wrong":
+        tries = "1 try" if result.tries_left == 1 else f"{result.tries_left} tries"
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"That code isn't right. {tries} left.")
+    if result.status == "locked":
+        raise HTTPException(status.HTTP_410_GONE, "Too many wrong tries. Send a new code.")
+    if result.status == "expired":
+        raise HTTPException(status.HTTP_410_GONE, "That code has expired. Send a new one.")
+    out = UserOut.model_validate(current.user)  # verify() marked it confirmed
+    out.roles = await roles.names_for(db, current.user.id)
+    return out

@@ -3,17 +3,34 @@
 Notifications hold email senders and subjects, medicine names and brief text; expired OAuth
 states hold a PKCE verifier; expired sign-in sessions and old audit entries hold device
 labels. Conversations, usage and request logs are pruned by their own jobs.
+
+Password accounts whose email was never confirmed go after a week: they may have been made
+with someone else's address. Admins are never removed this way.
 """
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete
+import structlog
+from sqlalchemy import delete, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth import roles
 from app.core.config import get_settings
-from app.models import AuditLog, AuthSession, Notification, OAuthState
+from app.models import (
+    AuditLog,
+    AuthSession,
+    EmailCode,
+    Notification,
+    OAuthState,
+    Role,
+    User,
+    UserRole,
+)
+
+log = structlog.get_logger()
 
 EVERY = timedelta(hours=6)  # cleanup, not urgent: no need to scan the tables every tick
+UNCONFIRMED_DAYS = 7
 _last_run: list[datetime] = []
 
 
@@ -34,8 +51,38 @@ async def prune(db: AsyncSession, now: datetime) -> int:
         delete(AuthSession).where(AuthSession.expires_at < now - timedelta(days=1)),
         delete(AuditLog).where(
             AuditLog.created_at < now - timedelta(days=s.audit_retention_days)),
+        delete(EmailCode).where(EmailCode.expires_at < now - timedelta(days=1)),
     ):
         res = await db.execute(stmt.execution_options(synchronize_session=False))
         removed += res.rowcount or 0  # type: ignore[attr-defined]
     await db.commit()
+    return removed + await _unconfirmed_accounts(db, now)
+
+
+async def _unconfirmed_accounts(db: AsyncSession, now: datetime) -> int:
+    from app.services import account  # account imports a lot; keep this module light
+
+    is_admin = exists().where(UserRole.user_id == User.id, UserRole.role_id == Role.id,
+                              Role.name == roles.ADMIN)
+    ids = list((await db.scalars(
+        select(User.id).where(
+            User.email_verified.is_(False),
+            User.password_hash.is_not(None),
+            User.created_at < now - timedelta(days=UNCONFIRMED_DAYS),
+            ~is_admin,
+        ).limit(200)
+    )).all())
+    removed = 0
+    for user_id in ids:
+        try:
+            user = await db.get(User, user_id)
+            if user is not None:
+                await account.delete_account(db, user)
+                removed += 1
+        except Exception as exc:  # noqa: BLE001 - one account mustn't stop the rest
+            await db.rollback()
+            log.warning("unconfirmed_delete_failed", user_id=str(user_id),
+                        error=type(exc).__name__)
+    if removed:
+        log.info("unconfirmed_accounts_deleted", count=removed)
     return removed

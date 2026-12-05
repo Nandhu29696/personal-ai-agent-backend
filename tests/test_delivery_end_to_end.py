@@ -144,6 +144,7 @@ async def test_climate_alert_reaches_every_channel_with_its_link(
     secret = os.urandom(16)
     async with db_session_factory() as db:
         user = await db.scalar(select(User))
+        user.email_verified = True  # email only goes to a confirmed address
         db.add(Device(owner_user_id=user.id, expo_push_token="ExponentPushToken[test]",
                       platform="android"))
         db.add(WebPushSubscription(

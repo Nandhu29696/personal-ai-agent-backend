@@ -64,3 +64,12 @@ class TokenPair(BaseModel):
     token_type: str = "bearer"  # noqa: S105 - OAuth token type, not a secret
     expires_in: int
     user: UserOut
+
+
+class SendCodeOut(BaseModel):
+    status: str  # sent | already
+    retry_after: int = 0  # seconds until another code can be sent
+
+
+class VerifyEmailRequest(BaseModel):
+    code: str = Field(pattern=r"^\s*\d{6}\s*$")

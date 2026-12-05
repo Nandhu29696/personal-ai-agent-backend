@@ -156,6 +156,15 @@ async def test_email_export(client: AsyncClient, monkeypatch) -> None:
 
     monkeypatch.setattr(mailer.aiosmtplib, "send", fake_send)
     t = await _register(client)
+    # Not until the address is confirmed: it may be someone else's.
+    res = await client.post("/api/v1/me/export/email", headers=_h(t))
+    assert res.status_code == 409
+    [code_mail] = sent
+    code = code_mail["Subject"].split()[0]
+    res = await client.post("/api/v1/auth/email/verify", headers=_h(t), json={"code": code})
+    assert res.status_code == 200, res.text
+    sent.clear()
+
     res = await client.post("/api/v1/me/export/email", headers=_h(t))
     assert res.status_code == 202 and res.json()["sent_to"] == "sam@example.com"
     [msg] = sent

@@ -121,3 +121,26 @@ class AuditLog(Base):
     target: Mapped[str | None] = mapped_column(String(255))
     details: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB, default=dict)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class EmailCode(Base):
+    """A one-time code sent by email: proving the address is yours (and later, password reset).
+
+    Only a hash is kept. One live code per user and purpose; a new one replaces it.
+    """
+
+    __tablename__ = "email_codes"
+    __table_args__ = (UniqueConstraint("user_id", "purpose", name="uq_email_codes_user_purpose"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()")
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    purpose: Mapped[str] = mapped_column(String(16))  # verify
+    code_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime]
+    attempts: Mapped[int] = mapped_column(default=0, server_default=text("0"))
+    sent_at: Mapped[datetime] = mapped_column(default=utcnow)
+    # Sends in the current hour, for the resend limit.
+    sends_this_hour: Mapped[int] = mapped_column(default=1, server_default=text("1"))
+    hour_started_at: Mapped[datetime] = mapped_column(default=utcnow)

@@ -3,9 +3,9 @@
 Admin is granted in three ways only:
 - the admin CLI:  uv run python -m app.admin grant <email>
 - another admin, in the Admin area (audited)
-- ADMIN_EMAILS in .env, and only for a *verified* email (Google sign-in). A password account
-  can't prove it owns its email, so it never gets admin from that list; otherwise anyone
-  could register an admin's address first and take the role.
+- ADMIN_EMAILS in .env, and only for a *verified* email (Google sign-in, or a password
+  account that entered the code we emailed). Until then it never gets admin from that list;
+  otherwise anyone could register an admin's address first and take the role.
 
 Nobody can remove the last admin, or their own admin role.
 """

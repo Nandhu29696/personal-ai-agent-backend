@@ -41,6 +41,7 @@ from app.models.usage import ApiUsage, LlmPrice
 from app.models.user import (
     AuditLog,
     AuthSession,
+    EmailCode,
     OAuthIdentity,
     Profile,
     Role,
@@ -58,6 +59,7 @@ __all__ = [
     "AssistantSettings",
     "Approval",
     "AuditLog",
+    "EmailCode",
     "AuthSession",
     "Base",
     "Connection",

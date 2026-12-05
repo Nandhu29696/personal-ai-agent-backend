@@ -37,6 +37,9 @@ class Channel(Protocol):
 class EmailChannel:
     async def send(self, db: AsyncSession, user: User, n: Notification,
                    devices: list[Device]) -> ChannelResult:
+        if not user.email_verified:
+            # Never mail an address nobody has proven: it may belong to someone else.
+            return ChannelResult(False, "email address not confirmed yet")
         s = get_settings()
         msg = EmailMessage()
         msg["From"] = s.smtp_from

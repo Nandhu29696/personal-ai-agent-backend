@@ -91,6 +91,9 @@ async def export(current: CurrentUser = Depends(get_current_user),
              dependencies=[Depends(rate_limit("export_email", 3, 3600))])
 async def email_export(current: CurrentUser = Depends(get_current_user),
                        db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    if not current.user.email_verified:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "Confirm your email address first, then we can send it there.")
     try:
         await account.email_export(db, current.user)
     except (aiosmtplib.SMTPException, OSError) as exc:
