@@ -2,7 +2,7 @@ import hmac
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +19,7 @@ from app.models import (
     WebPushSubscription,
 )
 from app.models.base import utcnow
+from app.notifications import channels as channel_registry
 from app.notifications import whatsapp
 from app.notifications.service import deliver, get_preferences, notify
 from app.schemas.phase1 import (
@@ -211,6 +212,13 @@ class WebPushKeys(BaseModel):
 class WebPushSubscribe(BaseModel):
     endpoint: str = Field(min_length=10, max_length=1000, pattern=r"^https://")
     keys: WebPushKeys
+
+    @field_validator("endpoint")
+    @classmethod
+    def _a_real_push_service(cls, v: str) -> str:
+        if not channel_registry.is_push_service(v):
+            raise ValueError("Not a browser push service address")
+        return v
 
 
 class WebPushUnsubscribe(BaseModel):

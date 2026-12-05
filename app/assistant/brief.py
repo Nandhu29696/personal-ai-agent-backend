@@ -219,7 +219,10 @@ async def _approvals(db: AsyncSession, user_id: uuid.UUID, now: datetime) -> Sec
                    f"{waiting} to approve")
 
 
-async def build(db: AsyncSession, user_id: uuid.UUID, now: datetime) -> Brief:
+async def build(db: AsyncSession, user_id: uuid.UUID, now: datetime,
+                include_health: bool = True) -> Brief:
+    """Today's brief. `include_health=False` when it's for the AI model and the user hasn't
+    turned on AI tips for Health: medicines and appointments then never reach the model."""
     profile = await db.get(Profile, user_id)
     tz = zone(profile.timezone if profile else None)
     settings = await get_settings_row(db, user_id)
@@ -243,7 +246,7 @@ async def build(db: AsyncSession, user_id: uuid.UUID, now: datetime) -> Brief:
         if section:
             sections.append(section)
     try:
-        health = await _health(db, user_id, now, tz)
+        health = await _health(db, user_id, now, tz) if include_health else None
     except Exception:  # noqa: BLE001 - same rule as the other sections
         log.warning("brief_section_failed", section="health")
         health = None

@@ -114,8 +114,9 @@ async def feed(topic: str | None = Query(None), current: CurrentUser = Depends(g
     if topic is not None and topic not in TOPICS:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unknown topic")
     now = utcnow()
+    uid = current.user.id  # a failed refresh rolls back, which expires `current.user`
     await news.refresh_if_stale(db, now)
-    rows = await news.ranked(db, current.user.id, now, topic=topic, limit=60, latest=True)
+    rows = await news.ranked(db, uid, now, topic=topic, limit=60, latest=True)
     await db.commit()
     return [_story(s, r) for s, r in rows]
 

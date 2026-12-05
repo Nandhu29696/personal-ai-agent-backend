@@ -139,16 +139,25 @@ async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
 async def sync_due(db: AsyncSession, now: datetime) -> int:
     """Worker job: sync Gmail connections not synced in the last interval."""
     cutoff = now - timedelta(minutes=get_settings().gmail_sync_interval_minutes)
-    conns = (await db.scalars(
-        select(Connection)
+    ids = (await db.scalars(
+        select(Connection.id)
         .outerjoin(EmailSyncState, EmailSyncState.connection_id == Connection.id)
         .where(Connection.service == "gmail", Connection.status == "active",
                (EmailSyncState.last_sync_at.is_(None)) | (EmailSyncState.last_sync_at <= cutoff))
+        .order_by(EmailSyncState.last_sync_at.asc().nulls_first())
         .limit(20).with_for_update(of=Connection, skip_locked=True)
     )).all()
     total = 0
-    for conn in conns:
-        total += await sync(db, conn, now)
+    for connection_id in ids:
+        # Loaded fresh each time: a rollback for an earlier mailbox expires loaded rows.
+        conn = await db.get(Connection, connection_id)
+        if conn is None or conn.status != "active":
+            continue
+        try:
+            total += await sync(db, conn, now)
+        except Exception:  # noqa: BLE001 - one bad mailbox must not stop the others
+            log.exception("gmail_sync_failed_unexpectedly")
+            await db.rollback()
     return total
 
 

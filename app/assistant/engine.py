@@ -122,9 +122,23 @@ async def _history(db: AsyncSession, conversation_id: uuid.UUID) -> list[dict[st
     return [_for_model(m) for m in rows]
 
 
-async def _run_tool(ctx: ToolContext, call: llm.ToolCall,
-                    offered: dict[str, Tool]) -> tuple[ToolResult, bool]:
-    """Run one tool call. Returns the result and whether it worked."""
+NOT_IN_YOUR_WORDS = ("This chat has text from other people in it (email, news or calendar), so "
+                     "I only make changes you ask for in your own words. Tell me exactly what "
+                     "to add, finish or log.")
+
+
+def _has_outside_text(messages: list[dict[str, Any]]) -> bool:
+    """Whether any tool result in the conversation so far carries other people's words."""
+    return any(m.get("role") == "tool" and str(m.get("content", "")).startswith(f"<{DATA_TAG}>")
+               for m in messages)
+
+
+async def _run_tool(ctx: ToolContext, call: llm.ToolCall, offered: dict[str, Tool],
+                    said: str = "", outside_text: bool = False) -> tuple[ToolResult, bool]:
+    """Run one tool call. Returns the result and whether it worked.
+
+    `said` is the user's latest message. Once `outside_text` is in the chat, a change must
+    match it, so instructions hidden in an email or invite can't make changes."""
     tool = offered.get(call.name)
     if tool is None:
         return ToolResult({"error": f"There is no tool called {call.name}."}), False
@@ -141,6 +155,10 @@ async def _run_tool(ctx: ToolContext, call: llm.ToolCall,
         args = tool.args.model_validate(json.loads(call.arguments or "{}"))
     except (ValueError, ValidationError) as exc:
         return ToolResult({"error": f"Bad arguments for {call.name}: {str(exc)[:300]}"}), False
+    if tool.action is not None and outside_text and not (
+            tool.said_by_user is not None and tool.said_by_user(args, said)):
+        log.info("assistant_change_refused_outside_text", tool=call.name)
+        return ToolResult({"error": NOT_IN_YOUR_WORDS}), False
     # Tools may commit (a Google token refresh does), so no savepoint here: the conversation
     # is committed before tools run, and a failing tool's work is rolled back on its own.
     try:
@@ -248,7 +266,8 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
         messages.append({"role": "assistant", "content": answer.text, "tool_calls": calls})
         for call in answer.tool_calls:
             yield {"type": "tool", "id": call.id, "name": call.name, "status": "running"}
-            result, ok = await _run_tool(ctx, call, offered)
+            result, ok = await _run_tool(ctx, call, offered, last_said,
+                                         _has_outside_text(messages))
             content = json.dumps(result.data, ensure_ascii=False, default=str)
             if result.untrusted:
                 content = llm.untrusted(DATA_TAG, content, limit=8000)

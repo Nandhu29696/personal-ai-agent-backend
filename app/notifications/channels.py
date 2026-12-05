@@ -114,6 +114,10 @@ class PushChannel:
         })
         ok, retry = 0, False
         for sub in subs:
+            if not is_push_service(sub.endpoint):  # saved before the check existed
+                await db.execute(delete(WebPushSubscription)
+                                 .where(WebPushSubscription.id == sub.id))
+                continue
             info = {"endpoint": sub.endpoint, "keys": {"p256dh": sub.p256dh, "auth": sub.auth}}
             host = httpx.URL(sub.endpoint).host
             started = time.monotonic()
@@ -152,6 +156,22 @@ WEB_PATHS = {"task": "/tasks", "weather": "/weather", "email": "/email", "news":
 def open_url(n: Notification) -> str:
     """What tapping a notification opens: its own link, else its agent's page."""
     return n.link or WEB_PATHS.get(n.source_agent, "/alerts")
+
+
+# The browsers' own push services. A subscription anywhere else is refused, so the server
+# never POSTs to an address a user made up (an internal host, say).
+PUSH_SERVICE_HOSTS = ("fcm.googleapis.com", "push.services.mozilla.com", "notify.windows.com",
+                      "push.apple.com")
+
+
+def is_push_service(endpoint: str) -> bool:
+    try:
+        url = httpx.URL(endpoint)
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return False
+    host = (url.host or "").lower().rstrip(".")
+    return url.scheme == "https" and url.port in (None, 443) and any(
+        host == h or host.endswith("." + h) for h in PUSH_SERVICE_HOSTS)
 
 
 class WhatsAppChannel:

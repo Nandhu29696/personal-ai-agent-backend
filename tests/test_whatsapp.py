@@ -149,3 +149,58 @@ async def test_whatsapp_outage_is_retried(
     async with db_session_factory() as db:
         prefs = await db.scalar(select(NotificationPreference))
         assert prefs.whatsapp_phone == "+447700900123"
+
+
+async def _pending(db_session_factory, *titles: str) -> None:
+    from app.models import User  # noqa: PLC0415
+    async with db_session_factory() as db:
+        user = await db.scalar(select(User))
+        for t in titles:
+            db.add(Notification(owner_user_id=user.id, source_agent="task", title=t, body="",
+                                channels=["whatsapp"], deliver_after=datetime.now(UTC)))
+        await db.commit()
+
+
+async def test_a_sent_message_with_an_odd_reply_is_not_sent_again(
+    client: AsyncClient, graph: FakeGraph, db_session_factory, monkeypatch
+) -> None:
+    h = await _login(client)
+    await _verify(client, h, graph)
+    await _pending(db_session_factory, "Odd reply")
+    # Meta accepted it (200) but the body isn't what we expect.
+    monkeypatch.setattr(whatsapp, "transport", httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"unexpected": True})))
+    async with db_session_factory() as db:
+        await deliver_due_notifications(db, datetime.now(UTC))
+    async with db_session_factory() as db:
+        n = await db.scalar(select(Notification).where(Notification.title == "Odd reply"))
+        assert n.status == "sent"
+
+
+async def test_one_failing_notification_does_not_undo_the_batch(
+    client: AsyncClient, graph: FakeGraph, db_session_factory, monkeypatch
+) -> None:
+    from app.notifications import channels  # noqa: PLC0415
+    h = await _login(client)
+    await _verify(client, h, graph)
+    await _pending(db_session_factory, "First", "Breaks", "Last")
+    real = channels.CHANNEL_IMPLS["whatsapp"].send
+
+    async def flaky(db, user, n, devices):  # type: ignore[no-untyped-def]
+        if n.title == "Breaks":
+            raise RuntimeError("surprise")
+        return await real(db, user, n, devices)
+
+    monkeypatch.setattr(channels.CHANNEL_IMPLS["whatsapp"], "send", flaky)
+    sent_before = len(graph.sent)
+    async with db_session_factory() as db:
+        await deliver_due_notifications(db, datetime.now(UTC))
+    async with db_session_factory() as db:
+        rows = {n.title: n for n in await db.scalars(select(Notification))}
+    assert rows["First"].status == "sent" and rows["Last"].status == "sent"
+    assert rows["Breaks"].status == "pending" and rows["Breaks"].attempts == 1
+    assert len(graph.sent) == sent_before + 2
+    # The next tick doesn't send the delivered ones again.
+    async with db_session_factory() as db:
+        await deliver_due_notifications(db, datetime.now(UTC) + timedelta(hours=1))
+    assert len(graph.sent) == sent_before + 2  # "Breaks" still fails; nothing resent

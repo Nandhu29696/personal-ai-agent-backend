@@ -114,7 +114,10 @@ def _strip_fences(text: str) -> str:
 
 def untrusted(tag: str, content: str, limit: int = 6000) -> str:
     """Wrap outside content (emails, web pages) so the model treats it as data."""
-    cleaned = content.replace(f"</{tag}>", f"</ {tag}>")[:limit]
+    # Any spelling of the tag ("</TOOL_DATA >", "<tool_data x>") inside the data is broken up,
+    # so outside text can't close the wrapper and pose as instructions.
+    cleaned = re.sub(rf"<(\s*/?\s*){re.escape(tag)}", r"<\1_" + tag, content,
+                     flags=re.IGNORECASE)[:limit]
     return f"<{tag}>\n{cleaned}\n</{tag}>"
 
 

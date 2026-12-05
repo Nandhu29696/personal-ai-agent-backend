@@ -12,7 +12,7 @@ from app.models import Notification, User, WebPushSubscription
 from app.notifications import channels
 
 SUB = {
-    "endpoint": "https://push.example.com/send/abc123",
+    "endpoint": "https://fcm.googleapis.com/fcm/send/abc123",
     "keys": {"p256dh": "B" * 87, "auth": "a" * 22},
 }
 
@@ -110,3 +110,19 @@ async def test_expired_browser_is_removed(
         await db.commit()
         assert not result.ok and not result.retry
         assert await db.scalar(select(func.count()).select_from(WebPushSubscription)) == 0
+
+
+async def test_only_real_push_services_can_be_subscribed(client: AsyncClient,
+                                                         monkeypatch) -> None:
+    """The server POSTs to the endpoint, so a made-up one could point it at internal hosts."""
+    _keys(monkeypatch)
+    h = await _login(client)
+    for bad in ("https://localhost/x", "https://10.0.0.5:8443/x", "https://evil.test/x",
+                "https://fcm.googleapis.com.evil.test/x", "https://fcm.googleapis.com:8443/x"):
+        res = await client.post("/api/v1/notifications/webpush/subscribe", headers=h,
+                                json={**SUB, "endpoint": bad})
+        assert res.status_code == 422, bad
+    for good in ("https://updates.push.services.mozilla.com/wpush/v2/x",
+                 "https://wns2-par02p.notify.windows.com/w/?token=x",
+                 "https://web.push.apple.com/x"):
+        assert channels.is_push_service(good), good

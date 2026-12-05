@@ -66,6 +66,9 @@ class Tool:
     action: str | None = None
     # Whether this user can use it at all (e.g. health only with AI opted in).
     available: Callable[[ToolContext], Awaitable[bool]] | None = field(default=None)
+    # For changes: whether the arguments match what the user typed. Once outside text
+    # (email, news, calendar) is in the chat, a change runs only if this says yes.
+    said_by_user: Callable[[Any, str], bool] | None = field(default=None)
 
     def schema(self) -> dict[str, Any]:
         params = self.args.model_json_schema()
@@ -101,7 +104,9 @@ async def get_tasks(ctx: ToolContext, a: TasksArgs) -> ToolResult:
               "from_calendar": t.external_source == "google_calendar"} for t in tasks[:a.limit]]
     return ToolResult(
         {"view": a.view, "total": len(tasks), "tasks": items, "counts": counts},
-        {"kind": "tasks", "view": a.view, "items": items[:8], "total": len(tasks)})
+        {"kind": "tasks", "view": a.view, "items": items[:8], "total": len(tasks)},
+        # Calendar copies carry titles other people wrote (anyone can send an invite).
+        untrusted=any(i["from_calendar"] for i in items))
 
 
 class AgendaArgs(BaseModel):
@@ -124,7 +129,8 @@ async def get_agenda(ctx: ToolContext, a: AgendaArgs) -> ToolResult:
         "events": [{"title": e.title, "start": e.start, "end": e.end, "all_day": e.all_day,
                     "location": e.location} for e in events[:20]],
     }
-    return ToolResult(data, {"kind": "agenda", **data})
+    # Event titles and places come from invites other people can send.
+    return ToolResult(data, {"kind": "agenda", **data}, untrusted=bool(events))
 
 
 class RemindersArgs(BaseModel):
@@ -264,8 +270,11 @@ async def get_health_today(ctx: ToolContext, _a: NoArgs) -> ToolResult:
 # --- The day as a whole ------------------------------------------------------------------
 
 async def get_brief(ctx: ToolContext, _a: NoArgs) -> ToolResult:
-    b = (await brief_service.build(ctx.db, ctx.user_id, ctx.now)).as_dict()
-    return ToolResult(b, {"kind": "brief", "headline": b["headline"]})
+    # Health is in the brief the user sees, but reaches the model only with AI tips on.
+    b = (await brief_service.build(ctx.db, ctx.user_id, ctx.now,
+                                   include_health=await _health_ai_allowed(ctx))).as_dict()
+    # It quotes email senders, subjects and news headlines: other people's words.
+    return ToolResult(b, {"kind": "brief", "headline": b["headline"]}, untrusted=True)
 
 
 async def get_pending_approvals(ctx: ToolContext, _a: NoArgs) -> ToolResult:
@@ -392,6 +401,37 @@ def _due(day: str | None, at: str | None, ctx: ToolContext) -> datetime | None:
     return due
 
 
+# --- Is this change what the user asked for? ------------------------------------------------
+
+_WORDS = re.compile(r"[a-z0-9]+")
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in _WORDS.findall(text.lower()) if len(w) >= 3 or w.isdigit()}
+
+
+def _title_said(a: Any, said: str) -> bool:
+    """At least half the title's words are in the user's own message."""
+    want = _words(a.title)
+    return bool(want) and 2 * len(want & _words(said)) >= len(want)
+
+
+_HEALTH_WORDS = {
+    "water": ("water", "drank", "drink", "drunk", "litre", "liter", "glass", "ml"),
+    "exercise": ("exercis", "workout", "ran", "run", "walk", "jog", "gym", "swim", "cycl",
+                 "bike", "yoga", "train", "min"),
+    "steps": ("step",),
+    "sleep": ("slept", "sleep", "nap"),
+    "weight": ("weigh", "kg", "lb", "pound", "kilo"),
+    "mood": ("mood", "feel", "felt"),
+}
+
+
+def _health_said(a: Any, said: str) -> bool:
+    stems = _HEALTH_WORDS.get(a.kind, ())
+    return any(w.startswith(stem) for w in _WORDS.findall(said.lower()) for stem in stems)
+
+
 class AddTaskArgs(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     due_date: str | None = Field(None, description="today, tomorrow, a weekday or YYYY-MM-DD")
@@ -460,12 +500,13 @@ TOOLS: list[Tool] = [
     Tool("log_health", "Log something the user did today: water drunk, exercise, steps, "
          "sleep, weight or mood. Use it when they tell you, e.g. 'I drank 2 L of water'.",
          "health", LogHealthArgs, log_health, level=AutonomyLevel.L2_ACT, action="health.log",
-         available=_health_ai_allowed),
+         available=_health_ai_allowed, said_by_user=_health_said),
     Tool("add_task", "Add a task to the user's list, with an optional due date and time.",
-         "task", AddTaskArgs, add_task, level=AutonomyLevel.L2_ACT, action="task.create"),
+         "task", AddTaskArgs, add_task, level=AutonomyLevel.L2_ACT, action="task.create",
+         said_by_user=_title_said),
     Tool("complete_task", "Mark one of the user's open tasks as done, found by its title.",
          "task", CompleteTaskArgs, complete_task, level=AutonomyLevel.L2_ACT,
-         action="task.complete"),
+         action="task.complete", said_by_user=_title_said),
 ]
 
 BY_NAME = {t.name: t for t in TOOLS}

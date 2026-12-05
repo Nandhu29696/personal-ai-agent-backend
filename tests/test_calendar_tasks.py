@@ -142,3 +142,20 @@ async def test_worker_job_syncs_connected_calendars(
         assert await calendar_sync.sync_due(db, utcnow()) == 5  # 4 new + 1 marked done
         assert await calendar_sync.sync_due(db, utcnow()) == 0  # synced just now
     assert len(await _tasks(db_session_factory)) == 4
+
+
+async def test_a_failed_calendar_sync_still_shows_tasks(client: AsyncClient, monkeypatch) -> None:
+    """The sync rolls back on failure, which expires the signed-in user loaded in the same
+    session; the task list and agenda must still load."""
+    h = await _login(client)
+    await client.post("/api/v1/tasks", headers=h, json={"title": "Buy milk"})
+
+    async def broken(db, user_id):  # type: ignore[no-untyped-def]
+        raise RuntimeError("Google exploded")
+
+    monkeypatch.setattr(calendar_sync, "sync_if_stale", broken)
+    tasks = await client.get("/api/v1/tasks?view=all", headers=h)
+    assert tasks.status_code == 200, tasks.text
+    assert [t["title"] for t in tasks.json()] == ["Buy milk"]
+    agenda = await client.get("/api/v1/agenda", headers=h)
+    assert agenda.status_code == 200, agenda.text

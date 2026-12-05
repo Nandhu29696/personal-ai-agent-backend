@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.logging import log
 from app.models import Device, Notification, NotificationPreference, Reminder, Task, User
 from app.notifications import channels as channel_registry
 from app.notifications.policy import choose_channels, delivery_time
@@ -83,7 +84,11 @@ async def deliver(db: AsyncSession, n: Notification, now: datetime) -> None:
     for name in n.channels:
         if (results.get(name) or {}).get("ok"):
             continue
-        res = await channel_registry.CHANNEL_IMPLS[name].send(db, user, n, devices)
+        try:
+            res = await channel_registry.CHANNEL_IMPLS[name].send(db, user, n, devices)
+        except Exception as exc:  # noqa: BLE001 - one channel's surprise mustn't undo the others
+            log.warning("notification_channel_failed", channel=name, error=type(exc).__name__)
+            res = channel_registry.ChannelResult(False, "unexpected error", retry=True)
         results[name] = {"ok": res.ok, "detail": res.detail}
         retry = retry or (not res.ok and res.retry)
 

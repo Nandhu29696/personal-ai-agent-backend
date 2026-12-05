@@ -26,6 +26,7 @@ from sqlalchemy import select
 from app import worker
 from app.core.config import get_settings
 from app.models import Device, NewsStory, Notification, User, WebPushSubscription
+from app.notifications import channels
 from app.weather.climate import watch_due
 from tests.test_weather import FakeMeteo, _add_leeds, _login, meteo  # noqa: F401
 
@@ -159,6 +160,10 @@ async def test_climate_alert_reaches_every_channel_with_its_link(
 
     # The worker's job runner, at a fixed noon so the "not before 8am" rule can't interfere.
     monkeypatch.setattr(worker, "SessionLocal", db_session_factory)
+    # The local stand-in plays the browser's push service, which is normally refused.
+    real_check = channels.is_push_service
+    monkeypatch.setattr(channels, "is_push_service",
+                        lambda url: url.startswith(stand_ins.http_url) or real_check(url))
     assert await worker._job("climate_watch", lambda db, _now: watch_due(db, noon)) == 1
     assert await worker._job(
         "deliver", lambda db, _now: worker.deliver_due_notifications(db, noon)) == 1

@@ -104,17 +104,19 @@ async def sync_if_stale(db: AsyncSession, user_id: uuid.UUID) -> None:
 
 async def sync_due(db: AsyncSession, now: datetime) -> int:
     """Worker job: sync calendars not synced in the last 15 minutes."""
-    conns = (await db.scalars(
-        select(Connection).where(
+    # Plain ids, not rows: a rollback after one failure would expire every loaded row.
+    owners = (await db.scalars(
+        select(Connection.owner_user_id).where(
             Connection.service == "calendar", Connection.status == "active",
             Connection.sync_to_tasks.is_(True),
             (Connection.synced_at.is_(None)) | (Connection.synced_at <= now - SYNC_EVERY))
+        .order_by(Connection.synced_at.asc().nulls_first())
         .limit(20)
     )).all()
     total = 0
-    for conn in conns:
+    for owner in owners:
         try:
-            total += (await sync_user(db, conn.owner_user_id, now))[1]
+            total += (await sync_user(db, owner, now))[1]
         except Exception:  # noqa: BLE001 - one bad calendar must not stop the others
             log.exception("calendar_sync_failed")
             await db.rollback()

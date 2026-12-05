@@ -36,7 +36,11 @@ _task_agent = TaskAgent()
 
 
 async def _fresh_calendar(db: AsyncSession, user_id: uuid.UUID) -> None:
-    """Bring in new calendar events before showing tasks. Google trouble never blocks the list."""
+    """Bring in new calendar events before showing tasks. Google trouble never blocks the list.
+
+    On failure this rolls back, which expires every object loaded in `db` (current.user too):
+    callers must take plain ids first.
+    """
     try:
         await calendar_sync.sync_if_stale(db, user_id)
     except Exception:  # noqa: BLE001
@@ -57,8 +61,9 @@ async def list_tasks(
     current: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[TaskOut]:
-    await _fresh_calendar(db, current.user.id)
-    tasks = await task_service.list_tasks(db, current.user.id, view)
+    uid = current.user.id  # a failed calendar sync rolls back, which expires `current.user`
+    await _fresh_calendar(db, uid)
+    tasks = await task_service.list_tasks(db, uid, view)
     return [TaskOut.model_validate(t) for t in tasks]
 
 
@@ -154,14 +159,15 @@ async def agenda(
 
     Events are read live from Google and not stored. If Google fails, the rest still loads.
     """
-    await _fresh_calendar(db, current.user.id)
-    tz = await user_zone(db, current.user.id)
+    uid = current.user.id  # see list_tasks: read before anything can roll back
+    await _fresh_calendar(db, uid)
+    tz = await user_zone(db, uid)
     now = utcnow()
-    overdue = await task_service.list_tasks(db, current.user.id, "overdue")
-    today = await task_service.list_tasks(db, current.user.id, "today")
-    reminders = await task_service.upcoming_reminders(db, current.user.id, limit=10)
+    overdue = await task_service.list_tasks(db, uid, "overdue")
+    today = await task_service.list_tasks(db, uid, "today")
+    reminders = await task_service.upcoming_reminders(db, uid, limit=10)
     start, end = day_bounds(now, tz)
-    calendar_status, events = await integrations.todays_events(db, current.user.id, start, end)
+    calendar_status, events = await integrations.todays_events(db, uid, start, end)
     return AgendaOut(
         date=now.astimezone(tz).date().isoformat(),
         timezone=str(tz),

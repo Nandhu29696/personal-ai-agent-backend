@@ -86,8 +86,12 @@ async def send_template(to: str, template: str, text: str) -> str:
         raise WhatsAppError(f"WhatsApp busy ({res.status_code})", retry=True)
     if res.status_code != 200:
         try:
-            detail = res.json().get("error", {}).get("message", "")
-        except ValueError:
+            detail = str(res.json().get("error", {}).get("message", ""))
+        except (ValueError, AttributeError):
             detail = ""
         raise WhatsAppError(f"WhatsApp refused the message ({res.status_code}) {detail}".strip())
-    return str(res.json()["messages"][0]["id"])
+    # A 200 means it was sent: an odd body must not make us send it again.
+    try:
+        return str(res.json()["messages"][0]["id"])
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return ""
