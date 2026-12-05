@@ -144,6 +144,11 @@ class ChatReply:
 
     text: str
     tool_calls: list[ToolCall] = field(default_factory=list)
+    # What the call cost, for the admin page.
+    model: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: int = 0
 
 
 # Small models (Llama 3.x on Ollama) often write a tool call as JSON text instead of using the
@@ -200,7 +205,9 @@ async def chat_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]
     started = time.monotonic()
     status = None
     try:
-        async with httpx.AsyncClient(timeout=s.llm_timeout_seconds, transport=transport) as c:
+        # Waiting for the first word is the slow part (the model reads the whole prompt).
+        timeout = httpx.Timeout(s.llm_chat_timeout_seconds, connect=10)
+        async with httpx.AsyncClient(timeout=timeout, transport=transport) as c:
             async with c.stream("POST", f"{s.llm_base_url.rstrip('/')}/chat/completions",
                                 headers=headers, json=body) as res:
                 status = res.status_code
@@ -253,4 +260,7 @@ async def chat_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]
         found = _inline_tool_calls(text, names)
         if not found:
             yield text  # it looked like JSON but wasn't a tool call: show it after all
-    yield ChatReply("" if found and held else text, found)
+    yield ChatReply("" if found and held else text, found, model=model,
+                    prompt_tokens=int(tokens.get("prompt_tokens") or 0),
+                    completion_tokens=int(tokens.get("completion_tokens") or 0),
+                    latency_ms=latency_ms)

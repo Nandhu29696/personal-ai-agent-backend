@@ -1,18 +1,22 @@
 """What the assistant can look up, as tools the model may call.
 
 Each tool is a thin wrapper over a service the app already has, always scoped to the signed-in
-user. Phase 1 tools only read (level L0). Tools that change something will go through the
-approval engine's POLICY, decided in code, never by the model.
+user. Most only read (level L0).
+
+Tools that change something name an `action` from the approval engine's POLICY. The engine
+runs them only if that action is allowed at the "act" level (the user asked in the chat);
+anything that needs an approval, or is blocked, is refused.
 
 A tool returns `data` for the model (short, plain JSON) and a `card` the app can show. Text
 written by other people (emails, news) is marked untrusted, so the engine wraps it and the
 model is told not to follow instructions inside it.
 """
 
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -24,9 +28,10 @@ from app.agents.base import AutonomyLevel
 from app.assistant import brief as brief_service
 from app.email_agent import service as email_service
 from app.health import service as health_service
+from app.health.secure import seal
 from app.integrations import connections as integrations
 from app.integrations import open_meteo
-from app.models import Approval, HealthProfile, Task, Trip
+from app.models import Approval, HealthLog, HealthProfile, Task, Trip
 from app.news import service as news_service
 from app.news.feeds import TOPICS as NEWS_TOPICS
 from app.services import tasks as task_service
@@ -57,6 +62,8 @@ class Tool:
     args: type[BaseModel]
     run: Callable[[ToolContext, Any], Awaitable[ToolResult]]
     level: AutonomyLevel = AutonomyLevel.L0_READ
+    # For tools that change something: the POLICY action it performs.
+    action: str | None = None
     # Whether this user can use it at all (e.g. health only with AI opted in).
     available: Callable[[ToolContext], Awaitable[bool]] | None = field(default=None)
 
@@ -270,6 +277,166 @@ async def get_pending_approvals(ctx: ToolContext, _a: NoArgs) -> ToolResult:
     return ToolResult({"waiting_for_approval": items}, {"kind": "approvals", "items": items})
 
 
+# --- Changing things (POLICY "act" level: done when the user asks in the chat) ---------------
+
+class LogHealthArgs(BaseModel):
+    kind: Literal["water", "exercise", "steps", "sleep", "weight", "mood"]
+    amount: float = Field(gt=0, description="The number the user said, e.g. 2 for '2 L'")
+    unit: Literal["ml", "l", "glass", "min", "h", "steps", "kg", "lb", "score"] | None = Field(
+        None, description="The unit the user said: l, ml or glass for water; min or h for "
+                          "exercise and sleep; kg or lb for weight; score (1-5) for mood")
+
+
+# Per kind: (unit to store, conversions to it, the largest believable amount).
+_UNITS: dict[str, tuple[str, dict[str, float], float]] = {
+    "water": ("ml", {"ml": 1, "l": 1000, "glass": 250}, 10_000),
+    "exercise": ("min", {"min": 1, "h": 60}, 600),
+    "sleep": ("min", {"h": 60, "min": 1}, 16 * 60),
+    "steps": ("steps", {"steps": 1}, 100_000),
+    "weight": ("kg", {"kg": 1, "lb": 0.4536}, 400),
+    "mood": ("score", {"score": 1}, 5),
+}
+
+
+def _amount(kind: str, amount: float, unit: str | None) -> float | None:
+    """The amount in the stored unit, or None if it doesn't make sense."""
+    _, factors, top = _UNITS[kind]
+    if unit is None or unit not in factors:
+        unit = "h" if kind == "sleep" and amount <= 16 else next(iter(factors))
+    value = amount * factors[unit]
+    if kind == "water" and unit == "ml" and amount <= 10:
+        value = amount * 1000  # "2" for water means litres, not 2 ml
+    return value if 0 < value <= top else None
+
+
+def _suggestion(kind: str, total: float, goal: float, now_local: datetime) -> str:
+    """One practical next step, worked out here so it is right whatever the model."""
+    if kind == "water":
+        left = goal - total
+        if left <= 0:
+            return "Water goal reached for today."
+        hours = max(1, 21 - now_local.hour)
+        glasses = max(1, round(left / 250))
+        return (f"{left / 1000:.1f} L to go: about {glasses} glass{'es' if glasses > 1 else ''} "
+                f"of 250 ml over the next {hours} hour{'s' if hours > 1 else ''}.")
+    if kind == "exercise":
+        left = goal - total
+        return ("Exercise goal reached for today." if left <= 0
+                else f"{int(left)} more minutes to reach today's goal; a brisk walk counts.")
+    return ""
+
+
+async def log_health(ctx: ToolContext, a: LogHealthArgs) -> ToolResult:
+    value = _amount(a.kind, a.amount, a.unit)
+    if value is None:
+        return ToolResult({"error": f"{a.amount} {a.unit or ''} doesn't look right for "
+                                    f"{a.kind}. Ask the user to check the amount."})
+    now = ctx.now
+    data: dict[str, Any] = {}
+    if a.kind == "sleep":  # stored at the wake-up time, with when it started
+        data = {"start": (now - timedelta(minutes=value)).isoformat(), "quality": None}
+    ctx.db.add(HealthLog(owner_user_id=ctx.user_id, kind=a.kind, logged_at=now, amount=value,
+                         note_enc=seal(None, ctx.user_id), data=data, source="assistant"))
+    await ctx.db.commit()
+
+    profile = await health_service.get_profile(ctx.db, ctx.user_id)
+    start, end = day_bounds(now, ctx.tz)
+    t = await health_service.totals(ctx.db, ctx.user_id, start, end)
+    unit = _UNITS[a.kind][0]
+    logged = {"water": f"{value / 1000:.1f} L water", "exercise": f"{int(value)} min exercise",
+              "sleep": f"{value / 60:.1f} h sleep", "steps": f"{int(value)} steps",
+              "weight": f"{value:.1f} kg", "mood": f"mood {int(value)}/5"}[a.kind]
+    goal = {"water": profile.water_goal_ml, "exercise": profile.exercise_goal_min}.get(a.kind)
+    total = {"water": t.water_ml, "exercise": t.exercise_min}.get(a.kind)
+    result = {"ok": True, "logged": logged, "stored_as": f"{value:g} {unit}",
+              "today": {"water_ml": t.water_ml, "water_goal_ml": profile.water_goal_ml,
+                        "exercise_min": t.exercise_min,
+                        "exercise_goal_min": profile.exercise_goal_min,
+                        "sleep_min": t.sleep_min, "steps": t.steps},
+              "suggestion": _suggestion(a.kind, total or 0, goal or 0, now.astimezone(ctx.tz))
+              if goal else ""}
+    card = {"kind": "health", "title": "Logged", "logged": f"Logged {logged}",
+            "water_ml": t.water_ml, "water_goal_ml": profile.water_goal_ml,
+            "exercise_min": t.exercise_min, "exercise_goal_min": profile.exercise_goal_min}
+    return ToolResult(result, card)
+
+
+_WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def _due(day: str | None, at: str | None, ctx: ToolContext) -> datetime | None:
+    """'today' / 'tomorrow' / a weekday / YYYY-MM-DD, and HH:MM, in the user's time zone."""
+    local_now = ctx.now.astimezone(ctx.tz)
+    if not day and not at:
+        return None
+    when: date = local_now.date()
+    word = (day or "").strip().lower()
+    if word == "tomorrow":
+        when += timedelta(days=1)
+    elif word in _WEEKDAYS:
+        when += timedelta(days=(_WEEKDAYS.index(word) - when.weekday()) % 7 or 7)
+    elif word and word != "today":
+        when = date.fromisoformat(word)  # ValueError: reported as bad arguments
+    clock = time(18, 0) if when == local_now.date() else time(9, 0)
+    if at:
+        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", at.strip().lower())
+        if not m:
+            raise ValueError("due_time must look like 14:30")
+        hour, minute = int(m.group(1)), int(m.group(2) or 0)
+        hour += 12 if m.group(3) == "pm" and hour < 12 else 0
+        hour -= 12 if m.group(3) == "am" and hour == 12 else 0
+        clock = time(hour, minute)
+    due = datetime.combine(when, clock, tzinfo=ctx.tz)
+    if not day and due < local_now:
+        due += timedelta(days=1)  # "at 9" said in the evening means tomorrow morning
+    return due
+
+
+class AddTaskArgs(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    due_date: str | None = Field(None, description="today, tomorrow, a weekday or YYYY-MM-DD")
+    due_time: str | None = Field(None, description="24-hour HH:MM, e.g. 18:30")
+    priority: Literal["high", "normal", "low"] = "normal"
+
+
+async def add_task(ctx: ToolContext, a: AddTaskArgs) -> ToolResult:
+    try:
+        due = _due(a.due_date, a.due_time, ctx)
+    except ValueError as exc:
+        return ToolResult({"error": f"Couldn't read the due date: {exc}"})
+    task = await task_service.create_task(ctx.db, ctx.user_id, title=a.title.strip(),
+                                          due_at=due, priority=a.priority,
+                                          source_agent="assistant")
+    item = {"id": str(task.id), "title": task.title, "due": _when(task.due_at, ctx.tz),
+            "priority": task.priority, "status": task.status}
+    return ToolResult({"ok": True, "added": item},
+                      {"kind": "tasks", "title": "Task added", "items": [item], "total": 1})
+
+
+class CompleteTaskArgs(BaseModel):
+    title: str = Field(min_length=1, max_length=300, description="The task's title, or part")
+
+
+async def complete_task(ctx: ToolContext, a: CompleteTaskArgs) -> ToolResult:
+    want = a.title.strip().lower()
+    open_tasks = (await ctx.db.scalars(
+        select(Task).where(Task.owner_user_id == ctx.user_id, Task.status == "open",
+                           Task.external_source.is_(None), Task.title.ilike(f"%{want}%"))
+        .limit(10))).all()
+    exact = [t for t in open_tasks if t.title.lower() == want]
+    found = exact or open_tasks
+    if not found:
+        return ToolResult({"error": f"No open task matches '{a.title}'."})
+    if len(found) > 1:
+        return ToolResult({"error": "Several open tasks match; ask which one.",
+                           "matches": [t.title for t in found]})
+    task = await task_service.set_done(ctx.db, found[0], True)
+    item = {"id": str(task.id), "title": task.title, "due": _when(task.due_at, ctx.tz),
+            "status": "done"}
+    return ToolResult({"ok": True, "completed": item},
+                      {"kind": "tasks", "title": "Marked done", "items": [item], "total": 1})
+
+
 TOOLS: list[Tool] = [
     Tool("get_brief", "An overview of the user's day: tasks, weather, email, news, travel. "
          "Use for broad questions like 'what's my day like?'.", "assistant", NoArgs, get_brief),
@@ -290,6 +457,15 @@ TOOLS: list[Tool] = [
          available=_health_ai_allowed),
     Tool("get_pending_approvals", "Actions waiting for the user to approve.", "assistant",
          NoArgs, get_pending_approvals),
+    Tool("log_health", "Log something the user did today: water drunk, exercise, steps, "
+         "sleep, weight or mood. Use it when they tell you, e.g. 'I drank 2 L of water'.",
+         "health", LogHealthArgs, log_health, level=AutonomyLevel.L2_ACT, action="health.log",
+         available=_health_ai_allowed),
+    Tool("add_task", "Add a task to the user's list, with an optional due date and time.",
+         "task", AddTaskArgs, add_task, level=AutonomyLevel.L2_ACT, action="task.create"),
+    Tool("complete_task", "Mark one of the user's open tasks as done, found by its title.",
+         "task", CompleteTaskArgs, complete_task, level=AutonomyLevel.L2_ACT,
+         action="task.complete"),
 ]
 
 BY_NAME = {t.name: t for t in TOOLS}

@@ -10,6 +10,7 @@ people reaches the model wrapped as untrusted data.
 """
 
 import json
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -17,21 +18,40 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.base import AutonomyLevel
 from app.assistant.tools import Tool, ToolContext, ToolResult, available_tools
 from app.core.config import get_settings
 from app.core.logging import log
 from app.models import AssistantMessage, Conversation, User
-from app.services import llm, usage
+from app.services import approvals, llm, usage
 from app.services.timeutil import day_bounds, user_zone
 from app.weather import service as weather_service
 
 MAX_STEPS = 6          # model calls in one turn; the last one may not call tools
 HISTORY = 24           # earlier messages sent with each turn
-TURN_SECONDS = 120     # after this, the assistant answers with what it has
+TURN_SECONDS = 180     # after this, the assistant answers with what it has
 DATA_TAG = "tool_data"
+
+# Words that make up greetings, thanks and chit-chat. A message made only of these is small
+# talk: the assistant answers casually and looks nothing up (small models otherwise fetch the
+# whole day for a "hi"). "Hi, what's due today?" has other words, so it is a real question.
+_SMALL_TALK = set("""
+hi hello hey hiya heya yo howdy hola namaste greetings morning afternoon evening night good
+gm gn there all you guys assistant buddy friend mate again
+how are r u you doing is it going things been whats what's sup up how's hows wassup
+thanks thank thx ty cheers much so very a lot appreciate it
+ok okay k cool great nice awesome perfect lovely sure alright fine well
+bye goodbye later see ya cya take care soon talk to
+lol haha hehe nothing just and too me i'm im am also
+""".split())
+
+
+def is_small_talk(text: str) -> bool:
+    words = re.findall(r"[a-z']+", text.lower())
+    return bool(words) and len(words) <= 8 and all(w in _SMALL_TALK for w in words)
 
 Event = dict[str, Any]
 
@@ -43,7 +63,8 @@ async def messages_today(db: AsyncSession, user_id: uuid.UUID, now: datetime) ->
         AssistantMessage.created_at >= start, AssistantMessage.created_at < end)) or 0
 
 
-async def _system_prompt(db: AsyncSession, user: User, ctx: ToolContext) -> str:
+async def _system_prompt(db: AsyncSession, user: User, ctx: ToolContext,
+                         offered: dict[str, Tool]) -> str:
     local = ctx.now.astimezone(ctx.tz)
     places = [f"{p.label} ({p.name.split(',')[0]})"
               for p in await weather_service.places(db, user.id)]
@@ -55,14 +76,26 @@ async def _system_prompt(db: AsyncSession, user: User, ctx: ToolContext) -> str:
         f"The user is {name}. It is {local:%A} {local.day} {local:%B %Y}, {local:%H:%M} "
         f"({ctx.tz.key}).",
         f"Saved places: {', '.join(places) if places else 'none yet'}.",
+        "When the user greets you, thanks you or just chats, reply casually and warmly in a "
+        "sentence or two, like a friend would, and ask how you can help. Don't look anything "
+        "up or list their tasks unless they ask.",
         "Use the tools to look up the user's tasks, calendar, reminders, weather, email, "
         "news, trips and health. Never invent tasks, events, emails, numbers or news: if a "
         "tool doesn't give it, say you don't know. If a tool reports an error, say so plainly "
         "and suggest where in the app to fix it.",
-        "For now you can only look things up. If the user asks you to change something (add "
-        "or finish a task, set a reminder, send or draft an email, book, log health data), "
-        "say you can't do that from chat yet and name the page where they can: Tasks, Email, "
-        "Weather, Travel or Health. Never say you did something you didn't do.",
+        "You can also add tasks, mark tasks done and (when offered) log health entries: water, "
+        "exercise, steps, sleep, weight and mood. Do it when the user asks or tells you they "
+        "did something, e.g. 'I drank 2 L of water'. Only say something is done when a tool "
+        "result says ok; if it reports an error, say what went wrong. After a change, confirm "
+        "it in one sentence with the new total, then give the tool's suggestion in your own "
+        "words.",
+        "You can't yet set reminders, edit or delete things, draft or send email, book or pay: "
+        "say so and name the page where they can (Tasks, Email, Travel or Health). Never say "
+        "you did something you didn't do.",
+        *([] if "log_health" in offered else [
+            "Health logging isn't available in this chat (the Health agent or its AI option "
+            "is off). If the user wants to log water, sleep or exercise, tell them to log it on "
+            "the Health page, or turn on AI tips there to do it here."]),
         "Health: general wellness only. Never diagnose, never give medical advice or change a "
         "dose; suggest a doctor or pharmacist for medical questions.",
         llm.untrusted_rule(DATA_TAG),
@@ -95,18 +128,34 @@ async def _run_tool(ctx: ToolContext, call: llm.ToolCall,
     tool = offered.get(call.name)
     if tool is None:
         return ToolResult({"error": f"There is no tool called {call.name}."}), False
+    if tool.action is not None:
+        # Changes follow the approval engine's policy, never the model's say-so: only actions
+        # allowed at the "act" level run straight from the chat.
+        needed = approvals.POLICY.get(tool.action)
+        if (tool.action in approvals.BLOCKED or needed is None
+                or needed not in (AutonomyLevel.L0_READ, AutonomyLevel.L1_DRAFT,
+                                  AutonomyLevel.L2_ACT)):
+            return ToolResult({"error": "That needs your approval in the app; it can't be "
+                                        "done from chat."}), False
     try:
         args = tool.args.model_validate(json.loads(call.arguments or "{}"))
     except (ValueError, ValidationError) as exc:
         return ToolResult({"error": f"Bad arguments for {call.name}: {str(exc)[:300]}"}), False
+    # Tools may commit (a Google token refresh does), so no savepoint here: the conversation
+    # is committed before tools run, and a failing tool's work is rolled back on its own.
     try:
-        # A savepoint: a tool that fails undoes only its own work, not the conversation's.
-        async with ctx.db.begin_nested():
-            with usage.acting_as(tool.agent):
-                return await tool.run(ctx, args), True
+        with usage.acting_as(tool.agent):
+            return await tool.run(ctx, args), True
     except Exception:  # noqa: BLE001 - a failing tool must not end the conversation
         log.exception("assistant_tool_failed", tool=call.name)
+        await ctx.db.rollback()
         return ToolResult({"error": f"{call.name} failed. Try again later."}), False
+
+
+def _usage(answer: llm.ChatReply) -> dict[str, Any]:
+    """What one model call cost, stored on the message it wrote (for the admin page)."""
+    return {"model": answer.model or None, "prompt_tokens": answer.prompt_tokens,
+            "completion_tokens": answer.completion_tokens, "latency_ms": answer.latency_ms}
 
 
 async def start(db: AsyncSession, user_id: uuid.UUID, conversation_id: uuid.UUID | None,
@@ -136,11 +185,15 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
     user = await db.get(User, user_id)
     if user is None:
         return
+    conv_id = conv.id  # plain values from here on: a failing tool's rollback expires objects
     ctx = ToolContext(db=db, user_id=user_id, tz=await user_zone(db, user_id), now=now)
     offered = {t.name: t for t in await available_tools(ctx)}
-    schemas = [t.schema() for t in offered.values()]
-    messages = [{"role": "system", "content": await _system_prompt(db, user, ctx)},
-                *await _history(db, conv.id)]
+    history = await _history(db, conv_id)
+    last_said = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+    # Small talk gets a casual answer: no tools offered, so nothing is looked up.
+    schemas = [] if is_small_talk(last_said) else [t.schema() for t in offered.values()]
+    messages = [{"role": "system", "content": await _system_prompt(db, user, ctx, offered)},
+                *history]
     deadline = time.monotonic() + TURN_SECONDS
     step = 0
 
@@ -175,20 +228,23 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
             text = answer.text.strip() or "Sorry, I don't have an answer for that."
             if not answer.text.strip():
                 yield {"type": "text", "delta": text}
-            msg = AssistantMessage(conversation_id=conv.id, owner_user_id=user_id,
-                                   role="assistant", content=text, created_at=stamp())
-            db.add(msg)
-            conv.updated_at = now
+            msg_id = uuid.uuid4()
+            db.add(AssistantMessage(id=msg_id, conversation_id=conv_id, owner_user_id=user_id,
+                                    role="assistant", content=text, created_at=stamp(),
+                                    **_usage(answer)))
+            await db.execute(update(Conversation).where(Conversation.id == conv_id)
+                             .values(updated_at=now))
             await db.commit()
-            yield {"type": "done", "message_id": str(msg.id), "conversation_id": str(conv.id)}
+            yield {"type": "done", "message_id": str(msg_id), "conversation_id": str(conv_id)}
             return
 
         calls = [{"id": c.id, "type": "function",
                   "function": {"name": c.name, "arguments": c.arguments}}
                  for c in answer.tool_calls]
-        db.add(AssistantMessage(conversation_id=conv.id, owner_user_id=user_id,
+        db.add(AssistantMessage(conversation_id=conv_id, owner_user_id=user_id,
                                 role="assistant", content=answer.text, tool_calls=calls,
-                                created_at=stamp()))
+                                created_at=stamp(), **_usage(answer)))
+        await db.commit()  # stored before any tool runs (tools may commit or roll back)
         messages.append({"role": "assistant", "content": answer.text, "tool_calls": calls})
         for call in answer.tool_calls:
             yield {"type": "tool", "id": call.id, "name": call.name, "status": "running"}
@@ -196,14 +252,14 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
             content = json.dumps(result.data, ensure_ascii=False, default=str)
             if result.untrusted:
                 content = llm.untrusted(DATA_TAG, content, limit=8000)
-            db.add(AssistantMessage(conversation_id=conv.id, owner_user_id=user_id,
+            db.add(AssistantMessage(conversation_id=conv_id, owner_user_id=user_id,
                                     role="tool", content=content, tool_call_id=call.id,
                                     tool_name=call.name, card=result.card if ok else None,
                                     created_at=stamp()))
+            await db.commit()
             messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
             yield {"type": "tool", "id": call.id, "name": call.name,
                    "status": "done" if ok else "error", "card": result.card if ok else None}
-        await db.commit()
 
 
 async def prune(db: AsyncSession, now: datetime) -> int:

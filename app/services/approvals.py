@@ -32,6 +32,9 @@ _LEVEL_ORDER = [AutonomyLevel.L0_READ, AutonomyLevel.L1_DRAFT, AutonomyLevel.L2_
 POLICY: dict[str, AutonomyLevel] = {
     "reminder.create": AutonomyLevel.L2_ACT,
     "task.create": AutonomyLevel.L2_ACT,
+    # Asked for in the assistant chat: the user's own records, done straight away.
+    "task.complete": AutonomyLevel.L2_ACT,
+    "health.log": AutonomyLevel.L2_ACT,
 }
 # Never allowed, whatever an agent proposes. Sending email is not something Personal AI Agent does.
 BLOCKED: set[str] = {"money.transfer", "payment.create", "email.send", "email.forward"}

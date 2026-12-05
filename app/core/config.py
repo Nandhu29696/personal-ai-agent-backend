@@ -203,6 +203,9 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = 45
     # The chat assistant calls tools, which needs a capable model. Empty: the general model.
     llm_model_assistant: str = ""
+    # How long a chat reply may take to start. Local models can need most of a minute to read
+    # the prompt before the first word, so this is longer than llm_timeout_seconds.
+    llm_chat_timeout_seconds: int = 120
     # Messages one user can send the assistant per day (each one may make several model calls).
     assistant_daily_messages: int = 200
     # Conversations untouched for this long are deleted.

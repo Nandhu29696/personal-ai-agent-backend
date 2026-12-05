@@ -18,7 +18,16 @@ from app.auth import roles
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.integrations import connections
-from app.models import ApiUsage, Approval, AuditLog, LlmPrice, Notification, Task
+from app.models import (
+    ApiUsage,
+    Approval,
+    AssistantMessage,
+    AuditLog,
+    LlmPrice,
+    Notification,
+    Task,
+    User,
+)
 from app.models.base import utcnow
 from app.services import llm
 
@@ -383,3 +392,129 @@ async def set_price(body: PriceIn, current: CurrentUser = Depends(admin_only),
     await db.commit()
     return PriceOut(model=row.model, input_per_million=row.input_per_million,
                     output_per_million=row.output_per_million, updated_at=row.updated_at)
+
+
+# ---- the assistant chat -------------------------------------------------------------------
+
+class AssistantDay(BaseModel):
+    day: date
+    messages: int
+    prompt_tokens: int
+    completion_tokens: int
+
+
+class AssistantUser(BaseModel):
+    user_id: str
+    name: str | None
+    email: str
+    messages: int
+    prompt_tokens: int
+    completion_tokens: int
+
+
+class AssistantCall(BaseModel):
+    """One model call in a chat: never the text, only what it cost."""
+
+    at: datetime
+    user: str
+    conversation_id: str
+    step: str  # "lookup" (asked for tools) or "reply"
+    tools: list[str]
+    model: str | None
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: int
+
+
+class AssistantUsageOut(BaseModel):
+    days: int
+    model: str | None  # what the chat uses now
+    messages: int  # sent by users
+    replies: int
+    model_calls: int
+    errors: int  # model calls that failed
+    conversations: int
+    active_users: int
+    prompt_tokens: int
+    completion_tokens: int
+    tokens_per_message: int
+    avg_call_ms: int | None
+    cost_usd: float | None  # None until the model has a price
+    by_day: list[AssistantDay]
+    top_users: list[AssistantUser]
+    recent: list[AssistantCall]
+
+
+@router.get("/usage/assistant", response_model=AssistantUsageOut)
+async def assistant_usage(days: int = Query(default=7, ge=1, le=90),
+                          _: CurrentUser = Depends(admin_only),
+                          db: AsyncSession = Depends(get_db)) -> AssistantUsageOut:
+    """Messages and tokens of the chat assistant: per day, per user and per model call."""
+    since = utcnow() - timedelta(days=days)
+    m = AssistantMessage
+    window = m.created_at >= since
+    calls = (m.role == "assistant") & (m.model.is_not(None))
+    prices = {p.model: p for p in (await db.scalars(select(LlmPrice))).all()}
+
+    messages = await db.scalar(select(func.count()).where(window, m.role == "user")) or 0
+    replies = await db.scalar(select(func.count()).where(
+        window, m.role == "assistant", m.tool_calls.is_(None))) or 0
+    conversations, users = (await db.execute(
+        select(func.count(func.distinct(m.conversation_id)),
+               func.count(func.distinct(m.owner_user_id))).where(window))).one()
+
+    by_model = (await db.execute(
+        select(m.model, func.count(), func.coalesce(func.sum(m.prompt_tokens), 0),
+               func.coalesce(func.sum(m.completion_tokens), 0), func.sum(m.latency_ms))
+        .where(window, calls).group_by(m.model))).all()
+    model_calls = sum(r[1] for r in by_model)
+    pt = sum(r[2] for r in by_model)
+    ct = sum(r[3] for r in by_model)
+    total_ms = sum(float(r[4] or 0) for r in by_model)
+    costs = [_cost(prices, model, p, c) for model, _n, p, c, _ms in by_model]
+    cost = None if any(c is None for c in costs) else sum(c or 0.0 for c in costs)
+
+    errors = await db.scalar(select(func.count()).select_from(ApiUsage).where(
+        ApiUsage.occurred_at >= since, ApiUsage.service == "llm",
+        ApiUsage.operation == "chat", ApiUsage.ok.is_(False))) or 0
+
+    day = cast(m.created_at, Date)
+    day_rows = (await db.execute(
+        select(day, func.count().filter(m.role == "user"),
+               func.coalesce(func.sum(m.prompt_tokens), 0),
+               func.coalesce(func.sum(m.completion_tokens), 0))
+        .where(window).group_by(day).order_by(day))).all()
+
+    top = (await db.execute(
+        select(m.owner_user_id, User.display_name, User.email,
+               func.count().filter(m.role == "user"),
+               func.coalesce(func.sum(m.prompt_tokens), 0),
+               func.coalesce(func.sum(m.completion_tokens), 0))
+        .join(User, User.id == m.owner_user_id).where(window)
+        .group_by(m.owner_user_id, User.display_name, User.email)
+        .order_by((func.coalesce(func.sum(m.prompt_tokens), 0)
+                   + func.coalesce(func.sum(m.completion_tokens), 0)).desc())
+        .limit(10))).all()
+
+    recent_rows = (await db.execute(
+        select(m, User.display_name, User.email).join(User, User.id == m.owner_user_id)
+        .where(window, calls).order_by(m.created_at.desc()).limit(30))).all()
+
+    return AssistantUsageOut(
+        days=days, model=llm._model("assistant") or None, messages=messages, replies=replies,
+        model_calls=model_calls, errors=errors, conversations=conversations or 0,
+        active_users=users or 0, prompt_tokens=pt, completion_tokens=ct,
+        tokens_per_message=int((pt + ct) / messages) if messages else 0,
+        avg_call_ms=_avg(total_ms, model_calls), cost_usd=cost,
+        by_day=[AssistantDay(day=d, messages=n, prompt_tokens=p, completion_tokens=c)
+                for d, n, p, c in day_rows],
+        top_users=[AssistantUser(user_id=str(uid), name=name, email=email, messages=n,
+                                 prompt_tokens=p, completion_tokens=c)
+                   for uid, name, email, n, p, c in top],
+        recent=[AssistantCall(
+            at=row.created_at, user=name or email, conversation_id=str(row.conversation_id),
+            step="lookup" if row.tool_calls else "reply",
+            tools=[c["function"]["name"] for c in row.tool_calls or []], model=row.model,
+            prompt_tokens=row.prompt_tokens, completion_tokens=row.completion_tokens,
+            latency_ms=row.latency_ms) for row, name, email in recent_rows],
+    )

@@ -99,10 +99,11 @@ async def test_answers_stream_and_the_conversation_is_kept(client: AsyncClient,
 
     system = model.requests[0]["messages"][0]
     assert system["role"] == "system" and "The user is Alex" in system["content"]
-    assert "get_tasks" in model.tool_names()
+    assert "tools" not in model.requests[0]  # "Hello" is small talk: nothing to look up
 
     model.replies = [text_reply("You said hello.")]
     await _chat(client, h, "What did I just say?", conv_id)
+    assert "get_tasks" in model.tool_names(1)  # a real question gets the tools
     sent = [(m["role"], m["content"]) for m in model.requests[1]["messages"][1:]]
     assert sent == [("user", "Hello"), ("assistant", "Hi Alex, how can I help?"),
                     ("user", "What did I just say?")]
@@ -265,3 +266,167 @@ async def test_old_conversations_are_pruned(client: AsyncClient, model: FakeMode
         assert await engine.prune(db, later) == 1
         assert await db.scalar(select(Conversation)) is None
         assert await db.scalar(select(AssistantMessage)) is None
+
+
+@pytest.mark.parametrize(("text", "small"), [
+    ("Hi", True), ("hello there!", True), ("Good morning", True), ("hey, how are you?", True),
+    ("Thanks so much", True), ("ok cool, bye", True),
+    ("Hi, what's due today?", False), ("hello, will it rain?", False),
+    ("What's my day like?", False),
+])
+def test_small_talk_is_recognised(text: str, small: bool) -> None:
+    assert engine.is_small_talk(text) is small
+
+
+async def test_greetings_get_a_casual_answer_without_lookups(client: AsyncClient,
+                                                             model: FakeModel) -> None:
+    h = await _login(client)
+    model.replies = [text_reply("Hey Alex! Good to hear from you. What can I do for you?")]
+    events = await _chat(client, h, "Hi there!")
+    assert "tools" not in model.requests[0]  # nothing to look up for a hello
+    assert not [e for e in events if e["type"] == "tool"]
+    assert "casually" in model.requests[0]["messages"][0]["content"]
+
+    model.replies = [text_reply("Nothing due today.")]
+    await _chat(client, h, "Hi, what's due today?", events[0]["conversation_id"])
+    assert "get_tasks" in model.tool_names(1)
+
+
+async def test_tools_may_commit_and_a_failing_one_keeps_the_conversation(
+        client: AsyncClient, model: FakeModel, monkeypatch) -> None:
+    # A Google token refresh commits in the middle of a tool; then one tool fails outright.
+    from dataclasses import replace  # noqa: PLC0415
+
+    from app.assistant import tools  # noqa: PLC0415
+
+    async def commits(ctx, _a):  # noqa: ANN001, ANN202
+        await ctx.db.commit()
+        return tools.ToolResult({"reminders": []}, {"kind": "reminders", "items": []})
+
+    async def commits_then_fails(ctx, _a):  # noqa: ANN001, ANN202
+        await ctx.db.commit()
+        raise RuntimeError("token refresh failed")
+
+    patched = [replace(t, run=commits) if t.name == "get_reminders"
+               else replace(t, run=commits_then_fails) if t.name == "get_brief" else t
+               for t in tools.TOOLS]
+    monkeypatch.setattr(tools, "TOOLS", patched)
+    h = await _login(client)
+    model.replies = [tool_reply("get_reminders", {}, "call_a"),
+                     tool_reply("get_brief", {}, "call_b"),
+                     text_reply("No reminders, and I couldn't get your brief.")]
+    events = await _chat(client, h, "What's coming up?")
+    assert [e["status"] for e in events if e["type"] == "tool" and e["status"] != "running"] == [
+        "done", "error"]
+    assert events[-1]["type"] == "done"
+    detail = (await client.get(f"/api/v1/assistant/conversations/{events[0]['conversation_id']}",
+                               headers=h)).json()
+    assert [m["role"] for m in detail["messages"]] == ["user", "tool", "assistant"]
+    assert detail["messages"][-1]["content"] == "No reminders, and I couldn't get your brief."
+
+
+# --- Changing things from the chat ------------------------------------------------------------
+
+async def _health_on(db_session_factory, ai: bool = True) -> None:
+    async with db_session_factory() as db:
+        user = await db.scalar(select(User))
+        db.add(HealthProfile(user_id=user.id, enabled=True, ai_tips=ai, water_goal_ml=3000))
+        await db.commit()
+
+
+async def test_logging_water_saves_it_and_answers_with_the_new_total(
+        client: AsyncClient, model: FakeModel, db_session_factory) -> None:
+    from app.models import HealthLog  # noqa: PLC0415
+    h = await _login(client)
+    await _health_on(db_session_factory)
+    model.replies = [tool_reply("log_health", {"kind": "water", "amount": 2, "unit": "l"}),
+                     text_reply("Logged 2 L. You're at 2.0 of 3.0 L: one more litre to go.")]
+    events = await _chat(client, h, "I drank 2L water today, can you update")
+
+    done = [e for e in events if e["type"] == "tool" and e["status"] == "done"]
+    assert done[0]["card"]["logged"] == "Logged 2.0 L water"
+    assert done[0]["card"]["water_ml"] == 2000 and done[0]["card"]["water_goal_ml"] == 3000
+    result = json.loads(model.requests[1]["messages"][-1]["content"])
+    assert result["ok"] and result["today"]["water_ml"] == 2000
+    assert result["suggestion"].startswith("1.0 L to go")
+    async with db_session_factory() as db:
+        log = await db.scalar(select(HealthLog))
+    assert log.kind == "water" and log.amount == 2000 and log.source == "assistant"
+
+
+@pytest.mark.parametrize(("kind", "amount", "unit", "stored"), [
+    ("water", 500, "ml", 500), ("water", 2, None, 2000), ("water", 3, "glass", 750),
+    ("exercise", 1.5, "h", 90), ("sleep", 7.5, None, 450), ("weight", 150, "lb", 68.04),
+])
+def test_health_amounts_are_converted(kind: str, amount: float, unit: str | None,
+                                      stored: float) -> None:
+    from app.assistant import tools  # noqa: PLC0415
+    assert tools._amount(kind, amount, unit) == pytest.approx(stored)
+    assert tools._amount("water", 50, "l") is None  # not believable: asked to check
+
+
+async def test_health_logging_needs_the_health_agent_with_ai_on(
+        client: AsyncClient, model: FakeModel, db_session_factory) -> None:
+    h = await _login(client)
+    await _health_on(db_session_factory, ai=False)
+    await _chat(client, h, "I drank 2L water today")
+    assert "log_health" not in model.tool_names(0)
+    assert "log it on the Health page" in model.requests[0]["messages"][0]["content"]
+
+
+async def test_tasks_can_be_added_and_completed(client: AsyncClient, model: FakeModel) -> None:
+    h = await _login(client)
+    model.replies = [tool_reply("add_task", {"title": "Buy milk", "due_date": "tomorrow",
+                                             "due_time": "9am"}),
+                     text_reply("Added “Buy milk” for tomorrow at 9.")]
+    events = await _chat(client, h, "Add buy milk tomorrow at 9am")
+    card = next(e["card"] for e in events if e["type"] == "tool" and e["status"] == "done")
+    assert card["title"] == "Task added" and card["items"][0]["title"] == "Buy milk"
+    assert card["items"][0]["due"].endswith("09:00")
+
+    await client.post("/api/v1/tasks", headers=h, json={"title": "Buy milk powder"})
+    model.replies = [tool_reply("complete_task", {"title": "milk"}),
+                     text_reply("Two tasks match: which one?")]
+    await _chat(client, h, "I bought the milk")
+    matches = json.loads(model.requests[3]["messages"][-1]["content"])["matches"]
+    assert sorted(matches) == ["Buy milk", "Buy milk powder"]  # asks which one
+    model.replies = [tool_reply("complete_task", {"title": "Buy milk"}), text_reply("Done!")]
+    await _chat(client, h, "The first one, Buy milk")
+    tasks = (await client.get("/api/v1/tasks?view=all", headers=h)).json()
+    assert {t["title"]: t["status"] for t in tasks} == {"Buy milk": "done",
+                                                         "Buy milk powder": "open"}
+
+
+async def test_changes_follow_the_approval_policy(client: AsyncClient, model: FakeModel,
+                                                  monkeypatch) -> None:
+    from app.agents.base import AutonomyLevel  # noqa: PLC0415
+    from app.services import approvals  # noqa: PLC0415
+    monkeypatch.setitem(approvals.POLICY, "task.create", AutonomyLevel.L3_COMMIT)
+    h = await _login(client)
+    model.replies = [tool_reply("add_task", {"title": "Buy milk"}), text_reply("I can't.")]
+    events = await _chat(client, h, "Add buy milk")
+    assert [e["status"] for e in events if e["type"] == "tool"] == ["running", "error"]
+    assert "needs your approval" in model.requests[1]["messages"][-1]["content"]
+    assert (await client.get("/api/v1/tasks?view=all", headers=h)).json() == []
+
+
+async def test_admin_sees_tokens_per_message_without_the_text(
+        client: AsyncClient, model: FakeModel, db_session_factory) -> None:
+    from tests.test_admin_operations import _admin_headers  # noqa: PLC0415
+    h = await _login(client)
+    model.replies = [tool_reply("get_tasks", {"view": "today"}), text_reply("Nothing today.")]
+    await _chat(client, h, "What's due today?")
+
+    member = await client.get("/api/v1/admin/usage/assistant", headers=h)
+    assert member.status_code == 403
+    admin, _ = await _admin_headers(client, db_session_factory)
+    body = (await client.get("/api/v1/admin/usage/assistant", headers=admin)).json()
+    assert body["model"] == "test-model" and body["messages"] == 1 and body["replies"] == 1
+    assert body["model_calls"] == 2  # one lookup, one reply
+    # The fake model reports 50 prompt and 7 completion tokens for the reply only.
+    assert body["prompt_tokens"] == 50 and body["completion_tokens"] == 7
+    assert body["tokens_per_message"] == 57 and body["cost_usd"] is None
+    assert body["top_users"][0]["email"] == "alex@example.com"
+    assert [(c["step"], c["tools"]) for c in body["recent"]] == [("reply", []),
+                                                                ("lookup", ["get_tasks"])]
+    assert "Nothing today" not in json.dumps(body)  # counts only, never what was said
