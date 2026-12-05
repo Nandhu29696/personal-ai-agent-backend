@@ -272,15 +272,33 @@ async def digests_due(db: AsyncSession, now: datetime) -> int:
         .where(NewsPreference.digest_enabled.is_(True)))).all()
     sent = 0
     for prefs, tz_name in rows:
+        user_id, digest_time = prefs.user_id, prefs.digest_time  # plain values
         local = now.astimezone(zone(tz_name))
-        if local.time() < prefs.digest_time:
+        if local.time() < digest_time:
             continue
-        exists = await db.scalar(select(NewsDigest.id).where(
-            NewsDigest.user_id == prefs.user_id, NewsDigest.digest_date == local.date()))
-        if exists is None and await build_digest(db, prefs.user_id, local.date(), now):
-            sent += 1
+        waiting = _nothing_until.get(user_id)
+        if waiting and waiting > now:
+            continue  # nothing to send a moment ago; new stories come at most every few minutes
+        try:
+            async with db.begin_nested():
+                exists = await db.scalar(select(NewsDigest.id).where(
+                    NewsDigest.user_id == user_id, NewsDigest.digest_date == local.date()))
+                if exists is not None:
+                    continue
+                if await build_digest(db, user_id, local.date(), now):
+                    sent += 1
+                    _nothing_until.pop(user_id, None)
+                else:
+                    _nothing_until[user_id] = now + NOTHING_RETRY
+        except Exception as exc:  # noqa: BLE001 - one user's digest mustn't stop the others
+            log.warning("news_digest_failed", user_id=str(user_id), error=type(exc).__name__)
     await db.commit()
     return sent
+
+
+# After finding no stories for someone, wait this long before ranking for them again.
+NOTHING_RETRY = timedelta(minutes=30)
+_nothing_until: dict[uuid.UUID, datetime] = {}
 
 
 async def todays_digest(db: AsyncSession, user_id: uuid.UUID,

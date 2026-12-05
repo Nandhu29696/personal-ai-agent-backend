@@ -324,11 +324,19 @@ async def _run_weather(db: AsyncSession, rule: StandingRule, local: datetime,
     if (tomorrow.weekday() not in p.days or not _due(local, p.notify_time)
             or rule.last_fired_key == key):
         return False
-    rule.last_fired_key = key  # checked for tomorrow, whatever the result
+    retry_at = rule.state.get("weather_retry_at")
+    if retry_at and datetime.fromisoformat(retry_at) > now:
+        return False  # the forecast failed a moment ago; don't ask again every tick
     place = await weather_service.get_place(db, rule.owner_user_id, p.place_id)
     if place is None:
+        rule.last_fired_key = key
         return False
+    # On failure this raises before marking the day checked, so it's tried again shortly
+    # (rules_due records when), still inside the alert window.
     fc = await open_meteo.forecast(place.latitude, place.longitude)
+    rule.last_fired_key = key  # checked for tomorrow, whatever the result
+    if "weather_retry_at" in rule.state:
+        rule.state = {k: v for k, v in rule.state.items() if k != "weather_retry_at"}
     day = next((d for d in fc.days if d.date == key), None)
     if day is None or not _matches(p.condition, day):
         return False
@@ -394,8 +402,12 @@ async def _run_health(db: AsyncSession, rule: StandingRule, local: datetime,
     return True
 
 
+WEATHER_RETRY = timedelta(minutes=10)
+
+
 async def rules_due(db: AsyncSession, now: datetime) -> int:
-    """Worker job: run every enabled rule that's due."""
+    """Worker job: run every enabled rule that's due. Each rule in its own savepoint, so one
+    rule's error (of any kind) is undone on its own and the others still run."""
     rows = (await db.execute(
         select(StandingRule, Profile.timezone)
         .outerjoin(Profile, Profile.user_id == StandingRule.owner_user_id)
@@ -404,16 +416,28 @@ async def rules_due(db: AsyncSession, now: datetime) -> int:
     fired = 0
     for rule, tz_name in rows:
         local = now.astimezone(zone(tz_name))
+        rule_id, kind = str(rule.id), rule.kind  # plain values: a savepoint rollback expires
         try:
-            if rule.kind == "reminder":
-                fired += await _run_reminder(db, rule, local, now)
-            elif rule.kind == "weather":
-                fired += await _run_weather(db, rule, local, now)
-            elif rule.kind == "email":
-                fired += await _run_email(db, rule, now)
-            elif rule.kind == "health":
-                fired += await _run_health(db, rule, local, now)
-        except (open_meteo.WeatherError, ValidationError):
-            log.warning("rule_failed", rule_id=str(rule.id), kind=rule.kind)
+            async with db.begin_nested():
+                if kind == "reminder":
+                    fired += await _run_reminder(db, rule, local, now)
+                elif kind == "weather":
+                    fired += await _run_weather(db, rule, local, now)
+                elif kind == "email":
+                    fired += await _run_email(db, rule, now)
+                elif kind == "health":
+                    fired += await _run_health(db, rule, local, now)
+        except open_meteo.WeatherError:
+            log.warning("rule_failed", rule_id=rule_id, kind=kind)
+            # The savepoint undid the retry time; keep it, so the next tick waits.
+            await _note_weather_retry(db, rule_id, now)
+        except Exception as exc:  # noqa: BLE001 - one bad rule mustn't stop everyone's
+            log.warning("rule_failed", rule_id=rule_id, kind=kind, error=type(exc).__name__)
     await db.commit()
     return fired
+
+
+async def _note_weather_retry(db: AsyncSession, rule_id: str, now: datetime) -> None:
+    rule = await db.get(StandingRule, uuid.UUID(rule_id), populate_existing=True)
+    if rule is not None:
+        rule.state = {**rule.state, "weather_retry_at": (now + WEATHER_RETRY).isoformat()}

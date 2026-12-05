@@ -14,6 +14,7 @@ import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AutonomyLevel, ProposedAction
@@ -134,6 +135,10 @@ async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
         state.last_sync_at = now
         await db.commit()
         log.warning("gmail_sync_failed", error=type(exc).__name__)
+        return 0
+    except IntegrityError:
+        # Another sync (the worker, or a second tap) saved the same messages first.
+        await db.rollback()
         return 0
 
 

@@ -13,9 +13,9 @@ import signal
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assistant import engine as assistant_engine
@@ -32,7 +32,7 @@ from app.models import JobExecution, JobRun, Notification, Reminder, WorkerHeart
 from app.models.base import utcnow
 from app.news.service import digests_due, refresh_job
 from app.notifications.service import deliver, notify_for_reminder
-from app.services import retention, usage
+from app.services import approvals, retention, usage
 from app.travel.service import check_trips
 from app.weather.climate import watch_due as climate_watch_due
 from app.weather.service import check_due_places
@@ -58,18 +58,39 @@ async def fire_due_reminders(db: AsyncSession, now: datetime) -> int:
     return len(reminders)
 
 
+# How long a claimed notification is left alone before another run may try it again.
+DELIVERY_LEASE = timedelta(minutes=5)
+
+
 async def deliver_due_notifications(db: AsyncSession, now: datetime) -> int:
-    pending = (await db.scalars(
-        select(Notification)
+    """Claim a batch with a short lease, then send and commit one at a time. A worker killed
+    mid-batch re-sends at most the one it was on (after the lease), never the whole batch, and
+    one notification's database error can't undo the others."""
+    ids = list((await db.scalars(
+        select(Notification.id)
         .where(Notification.status == "pending", Notification.deliver_after <= now)
         .order_by(Notification.deliver_after)
         .limit(BATCH)
         .with_for_update(skip_locked=True)
-    )).all()
-    for n in pending:
-        await deliver(db, n, now)
+    )).all())
+    if not ids:
+        return 0
+    await db.execute(update(Notification).where(Notification.id.in_(ids))
+                     .values(deliver_after=now + DELIVERY_LEASE)
+                     .execution_options(synchronize_session=False))
     await db.commit()
-    return len(pending)
+    for nid in ids:
+        try:
+            n = await db.get(Notification, nid, populate_existing=True)
+            if n is None or n.status != "pending":
+                continue
+            await deliver(db, n, now)
+            await db.commit()
+        except Exception as exc:  # noqa: BLE001 - the lease brings it back for another try
+            await db.rollback()
+            log.warning("notification_delivery_failed", notification_id=str(nid),
+                        error=type(exc).__name__)
+    return len(ids)
 
 
 async def _job(name: str, fn: Callable[[AsyncSession, datetime], Awaitable[int]]) -> int:
@@ -209,6 +230,7 @@ async def tick() -> dict[str, int]:
         "rules_fired": await _job("rules", rules_due),
         "briefs_sent": await _job("brief", briefs_due),
         "notifications_processed": await _job("deliver", deliver_due_notifications),
+        "approvals_unstuck": await _job("approvals_stuck", approvals.fail_stuck),
         "usage_pruned": await _job("usage_prune", _prune_usage),
         "conversations_pruned": await _job("assistant_prune", assistant_engine.prune),
         "old_data_pruned": await _job("retention", retention.prune),

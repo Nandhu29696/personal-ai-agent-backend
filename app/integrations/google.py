@@ -197,10 +197,17 @@ class CalendarEvent:
     location: str | None
 
 
+class EventList(list[CalendarEvent]):
+    """Events, plus whether the page limit cut the window short (more events came after)."""
+
+    truncated: bool = False
+
+
 async def list_events(
     access_token: str, time_min: datetime, time_max: datetime, max_pages: int = 4
-) -> list[CalendarEvent]:
-    """Events in the window, oldest first. Repeating events come as single occurrences."""
+) -> EventList:
+    """Events in the window, oldest first. Repeating events come as single occurrences.
+    Past max_pages the list stops early and says so (`truncated`)."""
     params = {
         "timeMin": time_min.isoformat(),
         "timeMax": time_max.isoformat(),
@@ -209,9 +216,9 @@ async def list_events(
         "maxResults": "250",
         "fields": "nextPageToken,items(id,summary,start,end,location,status)",
     }
-    events: list[CalendarEvent] = []
+    events = EventList()
     async with _client() as client:
-        for _ in range(max_pages):
+        for page in range(max_pages):
             res = await client.get(CALENDAR_EVENTS_URL, params=params,
                                    headers={"Authorization": f"Bearer {access_token}"})
             if res.status_code == 401:
@@ -237,6 +244,9 @@ async def list_events(
                     location=item.get("location"),
                 ))
             if not body.get("nextPageToken"):
+                break
+            if page == max_pages - 1:
+                events.truncated = True
                 break
             params["pageToken"] = body["nextPageToken"]
     return events

@@ -11,7 +11,7 @@ import uuid
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import log
@@ -54,8 +54,11 @@ async def sync_user(db: AsyncSession, user_id: uuid.UUID, now: datetime | None =
         return status, 0
     tz = await user_zone(db, user_id)
 
+    # Only copies that can still matter: open ones, and any in (or just before) the window.
+    # Not the whole history of done meetings on every sync.
     existing = {t.external_id: t for t in (await db.scalars(select(Task).where(
-        Task.owner_user_id == user_id, Task.external_source == SOURCE))).all()}
+        Task.owner_user_id == user_id, Task.external_source == SOURCE,
+        or_(Task.status == "open", Task.due_at >= start - timedelta(days=1))))).all()}
     changed = 0
     seen: set[str] = set()
     for ev in events:
@@ -84,10 +87,22 @@ async def sync_user(db: AsyncSession, user_id: uuid.UUID, now: datetime | None =
             changed += 1
 
     # Open copies of events that are gone from the calendar (cancelled, deleted, moved out).
+    # If Google's list was cut short, only up to the last event it did send: past that,
+    # "missing" just means "not fetched", and deleting would lose real tasks and reminders.
+    truncated = getattr(events, "truncated", False)
+    last = end
+    if truncated:
+        dated = [_times(ev, tz)[0] for ev in events if ev.start]
+        last = max(dated) if dated else start
+        log.warning("calendar_list_truncated", events=len(events))
+
+    def gone(due: datetime) -> bool:
+        return start <= due < last if truncated else start <= due <= end
+
     for ext_id, task in existing.items():
         if ext_id in seen or task.status != "open" or task.due_at is None:
             continue
-        if start <= task.due_at <= end:
+        if gone(task.due_at):
             await db.delete(task)
             changed += 1
 

@@ -99,6 +99,8 @@ async def sync_now(current: CurrentUser = Depends(get_current_user),
     conn = await get_connection(db, user_id, "gmail")
     if conn is None or conn.status != "active":
         raise HTTPException(status.HTTP_409_CONFLICT, "Connect Gmail in Settings first")
+    # If the worker syncs this mailbox at the same moment, sync() sees the clash and returns
+    # 0 instead of failing: the other run has saved the messages.
     new = await email.sync(db, conn, utcnow())
     return {"new_messages": new, **await email.overview(db, user_id)}
 

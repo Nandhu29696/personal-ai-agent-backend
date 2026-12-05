@@ -85,7 +85,10 @@ async def deliver(db: AsyncSession, n: Notification, now: datetime) -> None:
         if (results.get(name) or {}).get("ok"):
             continue
         try:
-            res = await channel_registry.CHANNEL_IMPLS[name].send(db, user, n, devices)
+            # A savepoint: a channel's own database writes (dropping a dead push token) that
+            # fail are undone on their own, and the session stays usable for the rest.
+            async with db.begin_nested():
+                res = await channel_registry.CHANNEL_IMPLS[name].send(db, user, n, devices)
         except Exception as exc:  # noqa: BLE001 - one channel's surprise mustn't undo the others
             log.warning("notification_channel_failed", channel=name, error=type(exc).__name__)
             res = channel_registry.ChannelResult(False, "unexpected error", retry=True)

@@ -7,11 +7,11 @@ out and the rest of the brief still goes.
 
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -301,18 +301,41 @@ async def briefs_due(db: AsyncSession, now: datetime) -> int:
         due = datetime.combine(local.date(), at, tzinfo=local.tzinfo)
         if not (due <= local < due + SEND_WINDOW):
             continue
-        try:
-            async with db.begin_nested():
-                db.add(DailyBrief(user_id=user_id, brief_date=local.date(), headline="",
-                                  sections=[]))
-        except IntegrityError:
-            continue  # already sent today
+        if not await _claim_day(db, user_id, local.date(), now):
+            continue  # already sent today (or being sent)
         try:
             await send(db, user_id, now)
             await db.commit()
             sent += 1
         except Exception:  # noqa: BLE001
             log.exception("brief_failed", user_id=str(user_id))
-            await db.rollback()  # drops the empty placeholder too
+            await db.rollback()
+            # Building the brief can commit part-way (a Google token refresh does), which
+            # keeps the empty placeholder; remove it so the next tick tries again.
+            await db.execute(delete(DailyBrief).where(
+                DailyBrief.user_id == user_id, DailyBrief.brief_date == local.date(),
+                DailyBrief.headline == ""))
+            await db.commit()
     await db.commit()
     return sent
+
+
+# An empty placeholder this old was left by a crash mid-send, not a send in progress.
+STALE_PLACEHOLDER = timedelta(minutes=10)
+
+
+async def _claim_day(db: AsyncSession, user_id: uuid.UUID, day: date, now: datetime) -> bool:
+    """Reserve today's brief for this user: an empty placeholder row, unique per day."""
+    try:
+        async with db.begin_nested():
+            db.add(DailyBrief(user_id=user_id, brief_date=day, headline="", sections=[],
+                              created_at=now))
+        return True
+    except IntegrityError:
+        pass
+    row = await db.scalar(select(DailyBrief).where(
+        DailyBrief.user_id == user_id, DailyBrief.brief_date == day).with_for_update())
+    if row is not None and row.headline == "" and row.created_at < now - STALE_PLACEHOLDER:
+        row.created_at = now  # take it over
+        return True
+    return False

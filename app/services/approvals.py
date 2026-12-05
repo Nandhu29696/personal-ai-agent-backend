@@ -246,3 +246,31 @@ async def edit(
     approval.version += 1
     await db.commit()
     return approval
+
+
+STUCK_AFTER = timedelta(minutes=15)
+
+
+async def fail_stuck(db: AsyncSession, now: datetime) -> int:
+    """Worker job: an approval left "executing" (the server restarted mid-action) would refuse
+    every later tap. After a while, record it as failed so the user can ask again."""
+    stuck = list((await db.scalars(
+        select(Approval)
+        .where(Approval.status == "executing", Approval.decided_at < now - STUCK_AFTER)
+        .limit(100)
+        .with_for_update(skip_locked=True)
+    )).all())
+    for approval in stuck:
+        key = f"approval:{approval.id}:v{approval.version}"
+        done = await db.scalar(select(ActionExecution.id)
+                               .where(ActionExecution.idempotency_key == key))
+        approval.status = "failed"
+        if done is None:
+            db.add(ActionExecution(
+                approval_id=approval.id, idempotency_key=key, status="failed",
+                result={"error": "This was interrupted before it finished. Ask again."}))
+        db.add(AuditLog(owner_user_id=approval.owner_user_id, actor="system",
+                        action="approval.failed", target=approval.action_type,
+                        details={"approval_id": str(approval.id), "reason": "interrupted"}))
+    await db.commit()
+    return len(stuck)
