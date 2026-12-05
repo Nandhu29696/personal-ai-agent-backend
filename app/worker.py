@@ -32,7 +32,7 @@ from app.models import JobExecution, JobRun, Notification, Reminder, WorkerHeart
 from app.models.base import utcnow
 from app.news.service import digests_due, refresh_job
 from app.notifications.service import deliver, notify_for_reminder
-from app.services import usage
+from app.services import retention, usage
 from app.travel.service import check_trips
 from app.weather.climate import watch_due as climate_watch_due
 from app.weather.service import check_due_places
@@ -211,6 +211,7 @@ async def tick() -> dict[str, int]:
         "notifications_processed": await _job("deliver", deliver_due_notifications),
         "usage_pruned": await _job("usage_prune", _prune_usage),
         "conversations_pruned": await _job("assistant_prune", assistant_engine.prune),
+        "old_data_pruned": await _job("retention", retention.prune),
     }
 
 

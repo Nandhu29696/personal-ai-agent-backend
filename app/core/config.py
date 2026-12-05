@@ -212,6 +212,9 @@ class Settings(BaseSettings):
     assistant_daily_messages: int = 200
     # Conversations untouched for this long are deleted.
     assistant_retention_days: int = 90
+    # Old notifications (they quote emails, medicines, briefs) and the audit log.
+    notification_retention_days: int = 90
+    audit_retention_days: int = 365
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod

@@ -285,15 +285,18 @@ async def send(db: AsyncSession, user_id: uuid.UUID, now: datetime,
 async def briefs_due(db: AsyncSession, now: datetime) -> int:
     """Worker job: each user's brief once a day, at their local brief time."""
     rows = (await db.execute(
-        select(User.id, Profile.timezone, AssistantSettings)
+        select(User.id, Profile.timezone, AssistantSettings.brief_enabled,
+               AssistantSettings.brief_time)
         .outerjoin(Profile, Profile.user_id == User.id)
         .outerjoin(AssistantSettings, AssistantSettings.user_id == User.id)
         .where(User.status == "active"))).all()
     sent = 0
-    for user_id, tz_name, settings in rows:
-        if settings is not None and not settings.brief_enabled:
+    # Plain values only, and a commit per user: one failed brief is rolled back on its own
+    # (so it's tried again next tick) without touching the others.
+    for user_id, tz_name, enabled, brief_time in rows:
+        if enabled is False:
             continue
-        at = settings.brief_time if settings else time(7, 0)
+        at = brief_time or time(7, 0)
         local = now.astimezone(zone(tz_name))
         due = datetime.combine(local.date(), at, tzinfo=local.tzinfo)
         if not (due <= local < due + SEND_WINDOW):
@@ -306,8 +309,10 @@ async def briefs_due(db: AsyncSession, now: datetime) -> int:
             continue  # already sent today
         try:
             await send(db, user_id, now)
+            await db.commit()
             sent += 1
         except Exception:  # noqa: BLE001
             log.exception("brief_failed", user_id=str(user_id))
+            await db.rollback()  # drops the empty placeholder too
     await db.commit()
     return sent

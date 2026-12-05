@@ -103,8 +103,12 @@ async def _summarise(story: NewsStory, budget: list[int]) -> None:
         story.summary_source_count = len(story.sources)
 
 
-async def refresh(db: AsyncSession, now: datetime, force: bool = False) -> int:
-    """Fetch every feed, merge into stories. Returns stories created or updated."""
+async def refresh(db: AsyncSession, now: datetime, force: bool = False,
+                  summaries: bool = True) -> int:
+    """Fetch every feed, merge into stories. Returns stories created or updated.
+
+    `summaries=False` (a page waiting on it): no AI summaries, only the quick fallback ones;
+    the worker's next run adds the AI ones."""
     s = get_settings()
     job = await db.scalar(select(JobRun).where(JobRun.name == JOB)
                           .with_for_update(skip_locked=True))
@@ -163,7 +167,7 @@ async def refresh(db: AsyncSession, now: datetime, force: bool = False) -> int:
             index.append((story, item_tokens))
             changed[story.cluster_key] = story
 
-    budget = [s.news_llm_summaries_per_run]
+    budget = [s.news_llm_summaries_per_run if summaries else 0]
     for story in changed.values():
         if story.summarized_by != "llm" or story.summary_source_count < len(story.sources):
             await _summarise(story, budget)
@@ -186,7 +190,7 @@ async def refresh_if_stale(db: AsyncSession, now: datetime) -> None:
             minutes=get_settings().news_refresh_minutes):
         return
     try:
-        await refresh(db, now)
+        await refresh(db, now, summaries=False)  # a page is waiting: no AI summaries here
     except Exception:  # noqa: BLE001
         await db.rollback()
         log.exception("news_refresh_on_read_failed")

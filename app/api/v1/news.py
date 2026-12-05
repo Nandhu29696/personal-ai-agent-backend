@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, user_rate_limit
 from app.core.database import get_db
 from app.models import NewsStory
 from app.models.base import utcnow
@@ -129,7 +129,7 @@ async def digest(current: CurrentUser = Depends(get_current_user),
                      stories=[_story(s) for s in stories])
 
 
-@router.post("/refresh")
+@router.post("/refresh", dependencies=[Depends(user_rate_limit("news_refresh", 3, 600, 12))])
 async def refresh(current: CurrentUser = Depends(get_current_user),
                   db: AsyncSession = Depends(get_db)) -> dict[str, int]:
     """Fetch feeds now, bypassing the scheduled refresh interval."""

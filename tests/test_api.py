@@ -44,7 +44,11 @@ async def test_same_identity_signs_into_same_user(client: AsyncClient) -> None:
     assert first["user"]["id"] == second["user"]["id"]
 
 
-async def test_refresh_rotates_and_detects_reuse(client: AsyncClient) -> None:
+async def test_refresh_rotates_and_detects_reuse(client: AsyncClient, monkeypatch) -> None:
+    from datetime import timedelta  # noqa: PLC0415
+
+    from app.auth import session_service  # noqa: PLC0415
+    monkeypatch.setattr(session_service, "CONCURRENT_REFRESH", timedelta(0))  # replay is late
     tokens = await _dev_login(client)
     old = tokens["refresh_token"]
 
@@ -102,3 +106,13 @@ async def test_agents_list_and_ask(client: AsyncClient) -> None:
     ask = await client.post("/api/v1/agents/ask", headers=_auth(tokens),
                             json={"text": "Will it rain tomorrow?"})
     assert ask.json()["routed_to"] == ["weather"]
+
+
+async def test_two_tabs_refreshing_together_stay_signed_in(client: AsyncClient) -> None:
+    """The same refresh token twice within a few seconds (two tabs waking up) both work."""
+    old = (await _dev_login(client))["refresh_token"]
+    first = await client.post("/api/v1/auth/refresh", json={"refresh_token": old})
+    second = await client.post("/api/v1/auth/refresh", json={"refresh_token": old})
+    assert first.status_code == 200 and second.status_code == 200
+    for t in (first.json(), second.json()):
+        assert (await client.get("/api/v1/me", headers=_auth(t))).status_code == 200

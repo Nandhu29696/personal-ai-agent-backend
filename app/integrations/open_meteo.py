@@ -1,7 +1,9 @@
 """Open-Meteo forecast and geocoding client, with a small in-process cache."""
 
+import asyncio
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 import httpx
 
@@ -79,6 +81,17 @@ MAX_FORECAST_DAYS = 16
 _range_cache: dict[tuple[float, float, str, str], tuple[float, list[Day]]] = {}
 
 
+CACHE_MAX = 2000  # entries per cache: coordinates can be anything, so memory must stay bounded
+
+
+def _remember(cache: dict, key: Any, value: Any) -> None:  # type: ignore[type-arg]
+    """Store, dropping the oldest entries once the cache is full."""
+    cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > CACHE_MAX:
+        cache.pop(next(iter(cache)))
+
+
 def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=10, transport=transport,
                              event_hooks=usage.http_hooks("open_meteo"))
@@ -104,6 +117,8 @@ async def search(query: str) -> list[PlaceResult]:
 
 
 _reverse_cache: dict[tuple[float, float], str | None] = {}
+_reverse_lock = asyncio.Lock()
+_reverse_last = [0.0]
 
 
 async def reverse(latitude: float, longitude: float) -> str | None:
@@ -115,6 +130,11 @@ async def reverse(latitude: float, longitude: float) -> str | None:
     key = (round(latitude, 2), round(longitude, 2))
     if key in _reverse_cache:
         return _reverse_cache[key]
+    async with _reverse_lock:  # Nominatim's policy: at most one request a second
+        wait = _reverse_last[0] + 1.0 - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _reverse_last[0] = time.monotonic()
     params: dict[str, str | float] = {"lat": key[0], "lon": key[1], "format": "jsonv2",
                                       "zoom": 10, "accept-language": "en"}
     try:
@@ -129,7 +149,7 @@ async def reverse(latitude: float, longitude: float) -> str | None:
                                    "county") if addr.get(k)), None)
     parts = [town, addr.get("state"), addr.get("country")]
     name = ", ".join(dict.fromkeys(p for p in parts if p)) or None
-    _reverse_cache[key] = name
+    _remember(_reverse_cache, key, name)
     return name
 
 
@@ -185,7 +205,7 @@ async def forecast(latitude: float, longitude: float) -> Forecast:
         )
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise WeatherError("Forecast is unavailable right now") from exc
-    _cache[key] = (time.monotonic() + CACHE_SECONDS, result)
+    _remember(_cache, key, (time.monotonic() + CACHE_SECONDS, result))
     return result
 
 
@@ -223,7 +243,7 @@ async def air_quality(latitude: float, longitude: float) -> AirQuality:
             peak_aqi=int(peak[1]) if peak[1] is not None else None, peak_time=peak[0])
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
         raise WeatherError("Air quality is unavailable right now") from exc
-    _air_cache[key] = (time.monotonic() + AIR_CACHE_SECONDS, result)
+    _remember(_air_cache, key, (time.monotonic() + AIR_CACHE_SECONDS, result))
     return result
 
 
@@ -252,5 +272,5 @@ async def daily_range(latitude: float, longitude: float, start: str, end: str) -
         ]
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise WeatherError("Forecast is unavailable right now") from exc
-    _range_cache[key] = (time.monotonic() + CACHE_SECONDS, days)
+    _remember(_range_cache, key, (time.monotonic() + CACHE_SECONDS, days))
     return days

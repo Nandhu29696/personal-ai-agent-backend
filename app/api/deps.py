@@ -6,6 +6,8 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import ratelimit
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import TokenError, decode_access_token
 from app.models import AuthSession, User
@@ -68,3 +70,22 @@ def reject_nulls_for_required(model: type, changes: dict[str, Any]) -> None:
     if bad:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                             f"{', '.join(bad)} can't be empty")
+
+
+def user_rate_limit(bucket: str, limit: int, window_seconds: int,
+                    overall: int | None = None):  # type: ignore[no-untyped-def]
+    """Dependency: at most `limit` calls per user per window (and `overall` for everyone
+    together, for work that costs the same whoever asks, like refreshing every feed)."""
+
+    async def dependency(current: CurrentUser = Depends(get_current_user)) -> None:
+        if not get_settings().rate_limit_enabled:
+            return
+        retry = ratelimit.check(bucket, str(current.user.id), limit, window_seconds)
+        if retry is None and overall is not None:
+            retry = ratelimit.check(bucket, "*everyone*", overall, window_seconds)
+        if retry is not None:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                                "You're doing that a lot. Try again shortly.",
+                                headers={"Retry-After": str(retry)})
+
+    return dependency

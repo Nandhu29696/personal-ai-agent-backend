@@ -159,3 +159,34 @@ async def test_a_failed_calendar_sync_still_shows_tasks(client: AsyncClient, mon
     assert [t["title"] for t in tasks.json()] == ["Buy milk"]
     agenda = await client.get("/api/v1/agenda", headers=h)
     assert agenda.status_code == 200, agenda.text
+
+
+async def test_a_failing_calendar_waits_before_it_is_tried_again(
+        client: AsyncClient, cal: Calendar, db_session_factory, monkeypatch) -> None:
+    from app.models import Connection  # noqa: PLC0415
+    h = await _login(client)
+    await _connect(client, h)
+    calls: list[int] = []
+    real = cal.handler
+
+    def down(request: httpx.Request) -> httpx.Response:
+        if str(request.url).startswith(google.CALENDAR_EVENTS_URL):
+            calls.append(1)
+            return httpx.Response(503)
+        return real(request)
+
+    monkeypatch.setattr(google, "transport", httpx.MockTransport(down))
+    now = utcnow()
+    async with db_session_factory() as db:
+        assert await calendar_sync.sync_due(db, now) == 0
+        assert await calendar_sync.sync_due(db, now + timedelta(minutes=1)) == 0
+    assert len(calls) == 1  # not retried on the next tick
+    async with db_session_factory() as db:
+        conn = await db.scalar(select(Connection).where(Connection.service == "calendar"))
+        assert conn.synced_at is None and conn.sync_retry_at is not None  # last good stays
+    # Back up: after the wait it syncs and clears the backoff.
+    monkeypatch.setattr(google, "transport", httpx.MockTransport(real))
+    async with db_session_factory() as db:
+        assert await calendar_sync.sync_due(db, now + timedelta(minutes=31)) > 0
+        conn = await db.scalar(select(Connection).where(Connection.service == "calendar"))
+        assert conn.sync_retry_at is None

@@ -20,6 +20,7 @@ from app.integrations import gmail, google
 from app.main import app
 from app.models import EmailMessage, Notification, Task, User
 from app.services import approvals, llm
+from tests.test_calendar import finish
 
 READ = "https://www.googleapis.com/auth/gmail.readonly"
 COMPOSE = "https://www.googleapis.com/auth/gmail.compose"
@@ -158,7 +159,7 @@ async def _connect_and_sync(client: AsyncClient, h: dict, db_session_factory) ->
     assert q["scope"] == [f"{IDENTITY} {READ} {COMPOSE}"]
     back = await client.get("/api/v1/integrations/google/callback",
                             params={"state": q["state"][0], "code": "c"})
-    assert "status=connected" in back.headers["location"]
+    assert "status=connected" in await finish(client, h, back.headers["location"])
     async with db_session_factory() as db:
         await sync_due(db, datetime.now(UTC))
 
@@ -198,7 +199,7 @@ async def test_reconnect_then_sync_fetches_latest_email(
     params = parse_qs(urlparse(connect.json()["authorization_url"]).query)
     callback = await client.get("/api/v1/integrations/google/callback",
                                 params={"state": params["state"][0], "code": "c"})
-    assert "status=connected" in callback.headers["location"]
+    assert "status=connected" in await finish(client, h, callback.headers["location"])
 
     synced = await client.post("/api/v1/email/sync", headers=h)
     assert synced.status_code == 200 and synced.json()["new_messages"] == 1

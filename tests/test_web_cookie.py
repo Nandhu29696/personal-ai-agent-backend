@@ -29,7 +29,7 @@ async def test_phone_flow_unchanged(client: AsyncClient) -> None:
     assert again.status_code == 200 and again.json()["refresh_token"]
 
 
-async def test_web_gets_an_httponly_cookie_not_a_token(client: AsyncClient) -> None:
+async def test_web_gets_an_httponly_cookie_not_a_token(client: AsyncClient, monkeypatch) -> None:
     res = await _register(client, WEB)
     assert res.status_code == 201
     assert res.json()["refresh_token"] is None and res.json()["access_token"]
@@ -45,7 +45,12 @@ async def test_web_gets_an_httponly_cookie_not_a_token(client: AsyncClient) -> N
     assert refreshed.status_code == 200 and refreshed.json()["refresh_token"] is None
     assert client.cookies.get(COOKIE) not in (None, first)
 
-    # Reusing the old cookie is treated as theft: 401 and the cookie is cleared.
+    # Reusing the old cookie (after the few seconds two tabs may overlap) is treated as
+    # theft: 401 and the cookie is cleared.
+    from datetime import timedelta  # noqa: PLC0415
+
+    from app.auth import session_service  # noqa: PLC0415
+    monkeypatch.setattr(session_service, "CONCURRENT_REFRESH", timedelta(0))
     client.cookies.set(COOKIE, first, path="/api/v1/auth")
     reused = await client.post("/api/v1/auth/refresh", headers=WEB)
     assert reused.status_code == 401

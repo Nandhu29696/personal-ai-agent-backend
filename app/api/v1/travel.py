@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, user_rate_limit
 from app.core.database import get_db
 from app.models import Approval, Trip
 from app.models.base import utcnow
@@ -268,7 +268,8 @@ async def trip_forecast(trip_id: uuid.UUID, current: CurrentUser = Depends(get_c
     return await travel.trip_forecast(trip, utcnow())
 
 
-@router.post("/trips/{trip_id}/itinerary", response_model=TripDetail)
+@router.post("/trips/{trip_id}/itinerary", response_model=TripDetail,
+             dependencies=[Depends(user_rate_limit("itinerary", 10, 3600))])
 async def replan(trip_id: uuid.UUID, current: CurrentUser = Depends(get_current_user),
                  db: AsyncSession = Depends(get_db)) -> TripDetail:
     trip = await _trip_or_404(db, current.user.id, trip_id)

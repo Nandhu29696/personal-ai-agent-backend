@@ -114,12 +114,18 @@ class AgendaArgs(BaseModel):
 
 
 async def get_agenda(ctx: ToolContext, a: AgendaArgs) -> ToolResult:
-    start, end = day_bounds(ctx.now + timedelta(days=a.days_ahead), ctx.tz)
-    tasks = (await ctx.db.scalars(
-        select(Task).where(Task.owner_user_id == ctx.user_id, Task.due_at >= start,
-                           Task.due_at < end, Task.external_source.is_(None))
-        .order_by(Task.due_at).limit(30))).all()
+    # The local date n days on (not n x 24 h, which can land on the wrong day around a
+    # clock change), from noon so day_bounds picks that day.
+    day_local = ctx.now.astimezone(ctx.tz).date() + timedelta(days=a.days_ahead)
+    start, end = day_bounds(datetime.combine(day_local, time(12), tzinfo=ctx.tz), ctx.tz)
     status, events = await integrations.todays_events(ctx.db, ctx.user_id, start, end)
+    # Calendar copies are left out only when the live events are shown instead; if Google
+    # can't be reached, the synced copies are the best we have.
+    query = select(Task).where(Task.owner_user_id == ctx.user_id, Task.due_at >= start,
+                               Task.due_at < end)
+    if status == "connected":
+        query = query.where(Task.external_source.is_(None))
+    tasks = (await ctx.db.scalars(query.order_by(Task.due_at).limit(30))).all()
     day = start.astimezone(ctx.tz)
     data = {
         "date": f"{day:%A} {day.day} {day:%B}",

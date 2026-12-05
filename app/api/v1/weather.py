@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, user_rate_limit
 from app.core.database import get_db
 from app.integrations import open_meteo
 from app.models import ClimateWatch, SavedPlace
@@ -67,7 +67,8 @@ async def _make_primary(db: AsyncSession, user_id: uuid.UUID, place: SavedPlace)
     place.is_primary = True
 
 
-@router.get("/search", response_model=list[SearchResult])
+@router.get("/search", response_model=list[SearchResult],
+            dependencies=[Depends(user_rate_limit("place_search", 60, 60))])
 async def search(q: str = Query(min_length=2, max_length=100),
                  _: CurrentUser = Depends(get_current_user)) -> list[SearchResult]:
     try:
@@ -76,7 +77,8 @@ async def search(q: str = Query(min_length=2, max_length=100),
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
 
 
-@router.get("/locate", response_model=SearchResult)
+@router.get("/locate", response_model=SearchResult,
+            dependencies=[Depends(user_rate_limit("place_locate", 10, 600))])
 async def locate(latitude: float = Query(ge=-90, le=90), longitude: float = Query(ge=-180, le=180),
                  timezone: str | None = Query(default=None, max_length=64),
                  _: CurrentUser = Depends(get_current_user)) -> SearchResult:

@@ -22,6 +22,7 @@ from app.models.base import utcnow
 
 Service = Literal["calendar", "gmail"]
 STATE_TTL = timedelta(minutes=10)
+CONFIRM_TTL = timedelta(minutes=5)  # from Google's redirect to the app confirming
 PROVIDER = "google"
 
 
@@ -69,60 +70,106 @@ async def start_connect(db: AsyncSession, user_id: uuid.UUID, service: Service,
 
 async def finish_connect(db: AsyncSession, state: str, code: str | None,
                          error: str | None) -> str | None:
-    """Handle Google's redirect. Returns the app link to send the browser to, or None."""
+    """Handle Google's redirect. Returns the app link to send the browser to, or None.
+
+    Nothing is connected here. The browser could belong to someone other than the person who
+    started (an attacker can send their own consent link to a victim), so the app, signed in,
+    confirms with a one-time `finish` code; only the person who started can (see
+    complete_connect).
+    """
     now = utcnow()
     pending = await db.scalar(
         select(OAuthState).where(OAuthState.state_hash == hash_token(state)).with_for_update())
     if pending is None or pending.used_at is not None or pending.expires_at <= now:
         return None
     pending.used_at = now  # single use, whatever happens next
-    await db.commit()
-
-    back = pending.return_to
+    back, service = pending.return_to, pending.service
     if error:
-        log.info("google_connect_failed", service=pending.service, reason=f"google:{error}")
+        log.info("google_connect_failed", service=service, reason=f"google:{error}")
     if error == "access_denied":
-        return _with_query(back, status="error", reason="access_denied",
-                           service=pending.service)
+        await db.commit()
+        return _with_query(back, status="error", reason="access_denied", service=service)
     if error or not code:
-        return _with_query(back, status="cancelled", service=pending.service)
-    try:
-        tokens = await google.exchange_code(code, pending.code_verifier, time.time())
-    except (google.GoogleError, httpx.HTTPError) as exc:
-        log.warning("google_connect_failed", service=pending.service, reason="exchange_failed",
-                    detail=str(exc)[:120])
-        return _with_query(back, status="error", reason="exchange_failed",
-                           service=pending.service)
+        await db.commit()
+        return _with_query(back, status="cancelled", service=service)
+    finish = secrets.token_urlsafe(32)
+    pending.state_hash = hash_token(finish)  # the state can't be used again; the code can
+    pending.extra = {"stage": "confirm",
+                     "code": crypto.encrypt(code, _aad(pending.user_id, service))}
+    pending.expires_at = now + CONFIRM_TTL
+    await db.commit()
+    return _with_query(back, status="confirm", finish=finish, service=service)
 
-    if not set(google.SCOPES[pending.service]) <= set(tokens.scopes):
+
+class ConnectExpired(Exception):
+    pass
+
+
+class ConnectNotYours(Exception):
+    pass
+
+
+async def complete_connect(db: AsyncSession, user_id: uuid.UUID,
+                           finish: str) -> tuple[str, str | None, str]:
+    """The signed-in app confirms a connection. Returns (status, reason, service), status
+    being "connected" or "error"."""
+    now = utcnow()
+    pending = await db.scalar(
+        select(OAuthState).where(OAuthState.state_hash == hash_token(finish)).with_for_update())
+    if (pending is None or (pending.extra or {}).get("stage") != "confirm"
+            or pending.expires_at <= now):
+        raise ConnectExpired
+    if pending.user_id != user_id:
+        # Started from another account: refuse and burn it, so it can't be finished at all.
+        pending.extra = {"stage": "refused"}
+        db.add(AuditLog(owner_user_id=pending.user_id, actor="system",
+                        action="integration.connect_refused",
+                        target=f"{PROVIDER}:{pending.service}"))
+        await db.commit()
+        log.warning("google_connect_refused_other_user", service=pending.service)
+        raise ConnectNotYours
+    service, verifier = pending.service, pending.code_verifier
+    code = crypto.decrypt(pending.extra["code"], _aad(user_id, service))
+    pending.extra = {"stage": "done"}
+    await db.commit()
+    status, reason = await _exchange_and_save(db, user_id, service, code, verifier, now)
+    return status, reason, service
+
+
+async def _exchange_and_save(db: AsyncSession, user_id: uuid.UUID, service: str, code: str,
+                             verifier: str, now: datetime) -> tuple[str, str | None]:
+    try:
+        tokens = await google.exchange_code(code, verifier, time.time())
+    except (google.GoogleError, httpx.HTTPError) as exc:
+        log.warning("google_connect_failed", service=service, reason="exchange_failed",
+                    detail=str(exc)[:120])
+        return "error", "exchange_failed"
+
+    if not set(google.SCOPES[service]) <= set(tokens.scopes):
         # The user unticked the permission on Google's screen.
-        log.info("google_connect_failed", service=pending.service,
-                 reason="permission_not_granted",
-                 missing=sorted(set(google.SCOPES[pending.service]) - set(tokens.scopes)))
+        log.info("google_connect_failed", service=service, reason="permission_not_granted",
+                 missing=sorted(set(google.SCOPES[service]) - set(tokens.scopes)))
         await _safe_revoke(tokens.refresh_token or tokens.access_token)
-        return _with_query(back, status="error", reason="permission_not_granted",
-                           service=pending.service)
+        return "error", "permission_not_granted"
     if not tokens.refresh_token:
-        log.info("google_connect_failed", service=pending.service, reason="no_refresh_token")
-        return _with_query(back, status="error", reason="no_refresh_token",
-                           service=pending.service)
+        log.info("google_connect_failed", service=service, reason="no_refresh_token")
+        return "error", "no_refresh_token"
     try:
         connected_email = await google.account_email(tokens.access_token)
     except (google.GoogleError, httpx.HTTPError) as exc:
-        log.warning("google_connect_failed", service=pending.service,
+        log.warning("google_connect_failed", service=service,
                     reason="account_unavailable", detail=str(exc)[:120])
         await _safe_revoke(tokens.refresh_token or tokens.access_token)
-        return _with_query(back, status="error", reason="account_unavailable",
-                           service=pending.service)
+        return "error", "account_unavailable"
 
     blob = json.dumps({"access_token": tokens.access_token, "expires_at": tokens.expires_at,
                        "refresh_token": tokens.refresh_token})
-    conn = await get_connection(db, pending.user_id, pending.service)
+    conn = await get_connection(db, user_id, service)
     if conn is None:
-        conn = Connection(owner_user_id=pending.user_id, provider=PROVIDER,
-                          service=pending.service, token_ciphertext="")
+        conn = Connection(owner_user_id=user_id, provider=PROVIDER, service=service,
+                          token_ciphertext="")
         db.add(conn)
-    conn.token_ciphertext = crypto.encrypt(blob, _aad(pending.user_id, pending.service))
+    conn.token_ciphertext = crypto.encrypt(blob, _aad(user_id, service))
     conn.token_key_version = crypto.KEY_VERSION
     conn.granted_scopes = tokens.scopes
     conn.connected_email = connected_email
@@ -130,12 +177,12 @@ async def finish_connect(db: AsyncSession, state: str, code: str | None,
     conn.last_error = None
     conn.connected_at = now
     await db.flush()
-    if pending.service == "gmail":
+    if service == "gmail":
         await _reset_gmail_sync(db, conn.id)
-    db.add(AuditLog(owner_user_id=pending.user_id, actor="user", action="integration.connected",
-                    target=f"{PROVIDER}:{pending.service}"))
+    db.add(AuditLog(owner_user_id=user_id, actor="user", action="integration.connected",
+                    target=f"{PROVIDER}:{service}"))
     await db.commit()
-    return _with_query(back, status="connected", service=pending.service)
+    return "connected", None
 
 
 async def _reset_gmail_sync(db: AsyncSession, connection_id: uuid.UUID) -> None:

@@ -23,6 +23,7 @@ from app.services.timeutil import user_zone
 
 SOURCE = "google_calendar"
 SYNC_EVERY = timedelta(minutes=15)
+RETRY_AFTER = timedelta(minutes=30)  # after a failed sync
 PAST = timedelta(days=1)
 AHEAD = timedelta(days=30)
 
@@ -46,7 +47,11 @@ async def sync_user(db: AsyncSession, user_id: uuid.UUID, now: datetime | None =
     start, end = now - PAST, now + AHEAD
     status, events = await todays_events(db, user_id, start, end)
     if status != "connected":
-        return status, 0  # never delete anything when the calendar couldn't be read
+        # Never delete anything when the calendar couldn't be read, and wait before trying
+        # again, so a broken calendar isn't retried on every tick.
+        conn.sync_retry_at = now + RETRY_AFTER
+        await db.commit()
+        return status, 0
     tz = await user_zone(db, user_id)
 
     existing = {t.external_id: t for t in (await db.scalars(select(Task).where(
@@ -86,7 +91,7 @@ async def sync_user(db: AsyncSession, user_id: uuid.UUID, now: datetime | None =
             await db.delete(task)
             changed += 1
 
-    conn.synced_at = now
+    conn.synced_at, conn.sync_retry_at = now, None
     await db.commit()
     if changed:
         log.info("calendar_tasks_synced", changed=changed)
@@ -98,7 +103,10 @@ async def sync_if_stale(db: AsyncSession, user_id: uuid.UUID) -> None:
     conn = await get_connection(db, user_id, "calendar")
     if conn is None or not conn.sync_to_tasks or conn.status != "active":
         return
-    if conn.synced_at is None or conn.synced_at < utcnow() - timedelta(minutes=5):
+    now = utcnow()
+    if conn.sync_retry_at is not None and conn.sync_retry_at > now:
+        return  # failed recently: wait
+    if conn.synced_at is None or conn.synced_at < now - timedelta(minutes=5):
         await sync_user(db, user_id)
 
 
@@ -109,7 +117,8 @@ async def sync_due(db: AsyncSession, now: datetime) -> int:
         select(Connection.owner_user_id).where(
             Connection.service == "calendar", Connection.status == "active",
             Connection.sync_to_tasks.is_(True),
-            (Connection.synced_at.is_(None)) | (Connection.synced_at <= now - SYNC_EVERY))
+            (Connection.synced_at.is_(None)) | (Connection.synced_at <= now - SYNC_EVERY),
+            (Connection.sync_retry_at.is_(None)) | (Connection.sync_retry_at <= now))
         .order_by(Connection.synced_at.asc().nulls_first())
         .limit(20)
     )).all()

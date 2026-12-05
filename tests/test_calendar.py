@@ -3,7 +3,7 @@
 import base64
 import hashlib
 import uuid
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 import pytest
@@ -90,12 +90,24 @@ async def _start(client: AsyncClient, h: dict) -> dict[str, str]:
     return {k: v[0] for k, v in q.items()}
 
 
+async def finish(client: AsyncClient, h: dict, location: str) -> str:
+    """The app's part after Google's redirect: confirm with the one-time `finish` code (as
+    the signed-in user). Returns the outcome as the old redirect link read."""
+    q = parse_qs(urlparse(location).query)
+    if q.get("status") != ["confirm"]:
+        return location
+    res = await client.post("/api/v1/integrations/google/finish", headers=h,
+                            json={"finish": q["finish"][0]})
+    assert res.status_code == 200, res.text
+    out = res.json()
+    params = {"status": out["status"], **({"reason": out["reason"]} if out["reason"] else {}),
+              "service": out["service"]}
+    return location.split("?")[0] + "?" + urlencode(params)
+
+
 async def _connect(client: AsyncClient, h: dict) -> str:
     params = await _start(client, h)
-    res = await client.get("/api/v1/integrations/google/callback",
-                           params={"state": params["state"], "code": "good-code"})
-    assert res.status_code == 302, res.text
-    return res.headers["location"]
+    return await _connect_with(client, params, h)
 
 
 async def test_authorization_url_asks_for_least_privilege(client: AsyncClient) -> None:
@@ -119,7 +131,7 @@ async def test_connect_stores_tokens_encrypted(
 ) -> None:
     h = await _login(client)
     params = await _start(client, h)
-    location = await _connect_with(client, params)
+    location = await _connect_with(client, params, h)
     assert location == "personalaiagent://integrations?status=connected&service=calendar"
 
     # PKCE: the verifier sent to Google matches the challenge in the authorisation URL.
@@ -150,17 +162,17 @@ async def test_connected_calendar_email_can_differ_from_owner_email(
     assert calendar["connected_email"] == "shared-calendar@example.com"
 
 
-async def _connect_with(client: AsyncClient, params: dict[str, str]) -> str:
+async def _connect_with(client: AsyncClient, params: dict[str, str], h: dict) -> str:
     res = await client.get("/api/v1/integrations/google/callback",
                            params={"state": params["state"], "code": "good-code"})
     assert res.status_code == 302, res.text
-    return res.headers["location"]
+    return await finish(client, h, res.headers["location"])
 
 
 async def test_state_is_single_use(client: AsyncClient, fake_google: FakeGoogle) -> None:
     h = await _login(client)
     params = await _start(client, h)
-    await _connect_with(client, params)
+    await _connect_with(client, params, h)
     replay = await client.get("/api/v1/integrations/google/callback",
                               params={"state": params["state"], "code": "good-code"})
     assert replay.status_code == 400
@@ -300,3 +312,44 @@ def test_ciphertext_is_bound_to_its_owner() -> None:
     assert crypto.decrypt(sealed, f"{alex}:google:calendar") == "secret"
     with pytest.raises(crypto.CryptoError):
         crypto.decrypt(sealed, f"{sam}:google:calendar")
+
+
+async def test_a_connection_finishes_only_for_who_started_it(
+    client: AsyncClient, fake_google: FakeGoogle, db_session_factory
+) -> None:
+    """An attacker starts a connection and sends the consent link to a victim. The victim's
+    browser comes back with the finish code, but only the attacker could confirm it, and
+    the attacker never sees the code; the victim's app confirming it is refused."""
+    attacker = await _login(client, "attacker@example.com")
+    victim = await _login(client, "victim@example.com")
+    params = await _start(client, attacker)
+    res = await client.get("/api/v1/integrations/google/callback",
+                           params={"state": params["state"], "code": "victims-consent"})
+    assert "status=confirm" in res.headers["location"]
+    assert fake_google.verifiers == []  # nothing exchanged with Google yet
+    code = parse_qs(urlparse(res.headers["location"]).query)["finish"][0]
+
+    refused = await client.post("/api/v1/integrations/google/finish", headers=victim,
+                                json={"finish": code})
+    assert refused.status_code == 403
+    # Burned: the attacker can't finish it either.
+    late = await client.post("/api/v1/integrations/google/finish", headers=attacker,
+                             json={"finish": code})
+    assert late.status_code == 410
+    for h in (attacker, victim):
+        listing = (await client.get("/api/v1/integrations", headers=h)).json()
+        assert all(i["status"] == "not_connected" for i in listing)
+
+
+async def test_finish_code_is_single_use(client: AsyncClient, fake_google: FakeGoogle) -> None:
+    h = await _login(client)
+    params = await _start(client, h)
+    res = await client.get("/api/v1/integrations/google/callback",
+                           params={"state": params["state"], "code": "good-code"})
+    code = parse_qs(urlparse(res.headers["location"]).query)["finish"][0]
+    first = await client.post("/api/v1/integrations/google/finish", headers=h,
+                              json={"finish": code})
+    assert first.json()["status"] == "connected"
+    again = await client.post("/api/v1/integrations/google/finish", headers=h,
+                              json={"finish": code})
+    assert again.status_code == 410

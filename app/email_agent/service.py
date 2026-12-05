@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AutonomyLevel, ProposedAction
@@ -147,6 +148,14 @@ async def sync_due(db: AsyncSession, now: datetime) -> int:
         .order_by(EmailSyncState.last_sync_at.asc().nulls_first())
         .limit(20).with_for_update(of=Connection, skip_locked=True)
     )).all()
+    if ids:
+        # Claim them: the row locks end at the first commit below, so mark them as synced
+        # now; another worker then skips them (a full sync is decided by history_id).
+        claim = pg_insert(EmailSyncState).values(
+            [{"connection_id": i, "last_sync_at": now} for i in ids])
+        await db.execute(claim.on_conflict_do_update(
+            index_elements=[EmailSyncState.connection_id], set_={"last_sync_at": now}))
+        await db.commit()
     total = 0
     for connection_id in ids:
         # Loaded fresh each time: a rollback for an earlier mailbox expires loaded rows.

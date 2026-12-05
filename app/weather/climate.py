@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import log
@@ -72,33 +73,53 @@ async def get_watch(db: AsyncSession, user_id: uuid.UUID) -> ClimateWatch:
 
 
 async def watch_due(db: AsyncSession, now: datetime) -> int:
-    """Worker job: one climate heads-up a day for each user with a saved place."""
-    places = (await db.scalars(
-        select(SavedPlace).where(SavedPlace.is_primary.is_(True))
+    """Worker job: one climate heads-up a day for each user with a saved place.
+
+    Every such user gets a ClimateWatch row first, so the rows can be claimed (FOR UPDATE
+    SKIP LOCKED: two workers never send the same one) and taken least-recently-sent first
+    (nobody is starved past the batch size).
+    """
+    missing = (await db.scalars(
+        select(SavedPlace.owner_user_id).where(SavedPlace.is_primary.is_(True))
         .outerjoin(ClimateWatch, ClimateWatch.user_id == SavedPlace.owner_user_id)
-        .where((ClimateWatch.user_id.is_(None)) | (ClimateWatch.enabled.is_(True)))
-        .limit(200))).all()
+        .where(ClimateWatch.user_id.is_(None)).limit(500))).all()
+    if missing:
+        await db.execute(pg_insert(ClimateWatch)
+                         .values([{"user_id": u, "enabled": True} for u in set(missing)])
+                         .on_conflict_do_nothing())
+        await db.commit()
+    rows = (await db.execute(
+        select(ClimateWatch, SavedPlace)
+        .join(SavedPlace, (SavedPlace.owner_user_id == ClimateWatch.user_id)
+              & SavedPlace.is_primary.is_(True))
+        .where(ClimateWatch.enabled.is_(True),
+               ClimateWatch.last_sent_on.is_(None)
+               | (ClimateWatch.last_sent_on < (now + timedelta(days=1)).date()))
+        .order_by(ClimateWatch.last_sent_on.asc().nulls_first())
+        .limit(200)
+        .with_for_update(of=ClimateWatch, skip_locked=True))).all()
     sent = 0
-    for place in places:
+    for watch, place in rows:
         try:
-            tz = await user_zone(db, place.owner_user_id)
-            local = now.astimezone(tz)
-            watch = await get_watch(db, place.owner_user_id)
-            # Once a day, and not before 8am so it doesn't land overnight.
-            if watch.last_sent_on == local.date() or local.hour < 8:
-                continue
-            found = await pick(db, place, now, skip=watch.last_story_id)
-            if found is None:
-                continue
-            story, near = found
-            title = ("Near you: " if near else "Climate watch: ") + story.title
-            body = (story.summary or "")[:240] or "Tap to read the story."
-            # Tapping it opens the article itself; News is the fallback.
-            source = (story.sources or [{}])[0].get("url") or ""
-            link = source if source.startswith("https://") else "/news"
-            await notify(db, place.owner_user_id, "weather", title[:200], body, now, link=link)
-            watch.last_sent_on, watch.last_story_id = local.date(), story.id
-            sent += 1
+            async with db.begin_nested():  # one user's failure leaves the others' sends
+                tz = await user_zone(db, place.owner_user_id)
+                local = now.astimezone(tz)
+                # Once a day, and not before 8am so it doesn't land overnight.
+                if watch.last_sent_on == local.date() or local.hour < 8:
+                    continue
+                found = await pick(db, place, now, skip=watch.last_story_id)
+                if found is None:
+                    continue
+                story, near = found
+                title = ("Near you: " if near else "Climate watch: ") + story.title
+                body = (story.summary or "")[:240] or "Tap to read the story."
+                # Tapping it opens the article itself; News is the fallback.
+                source = (story.sources or [{}])[0].get("url") or ""
+                link = source if source.startswith("https://") else "/news"
+                await notify(db, place.owner_user_id, "weather", title[:200], body, now,
+                             link=link)
+                watch.last_sent_on, watch.last_story_id = local.date(), story.id
+                sent += 1
         except Exception:  # noqa: BLE001 - one user must not stop the others
             log.exception("climate_watch_failed")
     await db.commit()

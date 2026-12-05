@@ -91,6 +91,36 @@ async def google_callback(
     return RedirectResponse(back, status_code=status.HTTP_302_FOUND)
 
 
+class FinishRequest(BaseModel):
+    finish: str = Field(min_length=10, max_length=200)
+
+
+class FinishOut(BaseModel):
+    status: Literal["connected", "error"]
+    reason: str | None = None
+    service: str
+
+
+@router.post("/google/finish", response_model=FinishOut)
+async def finish(
+    body: FinishRequest,
+    current: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> FinishOut:
+    """The app confirms a connection after Google sent the browser back with `finish`."""
+    try:
+        result, reason, service = await svc.complete_connect(db, current.user.id, body.finish)
+    except svc.ConnectExpired as exc:
+        raise HTTPException(status.HTTP_410_GONE,
+                            "This connection link has expired. Try connecting again.") from exc
+    except svc.ConnectNotYours as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "This Google connection was started from a different account, so "
+                            "it wasn't connected. If you didn't start it, you can ignore "
+                            "this.") from exc
+    return FinishOut(status=result, reason=reason, service=service)
+
+
 @router.post("/google/{service}/disconnect", status_code=status.HTTP_204_NO_CONTENT)
 async def disconnect(
     service: svc.Service,

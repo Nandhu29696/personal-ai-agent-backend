@@ -34,6 +34,8 @@ class Connection(Base):
     # Calendar only: copy events into tasks, and when that last ran.
     sync_to_tasks: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     synced_at: Mapped[datetime | None]
+    # After a failed sync: not tried again before this (synced_at keeps the last good one).
+    sync_retry_at: Mapped[datetime | None]
 
 
 class OAuthState(Base):

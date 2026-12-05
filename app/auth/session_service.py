@@ -100,15 +100,24 @@ async def start_session(db: AsyncSession, user: User, device_label: str | None) 
     return tokens
 
 
+# Two tabs refreshing with the same token at once is normal; reuse after this is theft.
+CONCURRENT_REFRESH = timedelta(seconds=10)
+
+
 async def rotate_session(db: AsyncSession, raw_refresh: str) -> IssuedTokens:
+    # Locked, so two refreshes with one token are decided one after the other: the second
+    # always sees that the first rotated it.
     current = await db.scalar(
         select(AuthSession).where(AuthSession.refresh_token_hash == hash_token(raw_refresh))
+        .with_for_update()
     )
     if current is None:
         raise AuthError("Session not found")
 
     now = utcnow()
-    if current.rotated_at is not None or current.revoked_at is not None:
+    just_rotated = (current.rotated_at is not None and current.revoked_at is None
+                    and now - current.rotated_at < CONCURRENT_REFRESH)
+    if not just_rotated and (current.rotated_at is not None or current.revoked_at is not None):
         # A refresh token was used twice: assume theft and end the whole family.
         await revoke_family(db, current.family_id)
         db.add(AuditLog(owner_user_id=current.user_id, actor="system",
@@ -121,7 +130,7 @@ async def rotate_session(db: AsyncSession, raw_refresh: str) -> IssuedTokens:
     user = await db.get_one(User, current.user_id)
     if user.status != "active":
         raise AuthError("This account is disabled. Contact an administrator.")
-    current.rotated_at = now
+    current.rotated_at = current.rotated_at or now
     await db.refresh(user, ["profile"])
     tokens = await _new_session(db, user, current.family_id, current.device_label)
     await db.commit()

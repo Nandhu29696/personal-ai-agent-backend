@@ -221,3 +221,37 @@ def test_django_style_email_settings() -> None:
     assert s.smtp_password == "abcdefghijklmnop"
     assert s.smtp_starttls and not s.smtp_ssl and s.smtp_timeout == 20
     assert s.smtp_from == "Personal AI Agent <me@example.com>"
+
+
+async def test_old_personal_data_is_pruned(client: AsyncClient, db_session_factory) -> None:
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+    from app.models import AuditLog, Notification, OAuthState, User  # noqa: PLC0415
+    from app.services import retention  # noqa: PLC0415
+    await client.post("/api/v1/auth/dev-login", json={"email": "old@example.com"})
+    now = datetime.now(UTC)
+    async with db_session_factory() as db:
+        uid = (await db.scalar(select(User))).id
+        old, recent = now - timedelta(days=120), now - timedelta(days=5)
+        db.add_all([
+            Notification(owner_user_id=uid, source_agent="health", title="Metformin 8:00",
+                         status="sent", created_at=old),
+            Notification(owner_user_id=uid, source_agent="task", title="Recent", status="sent",
+                         created_at=recent),
+            Notification(owner_user_id=uid, source_agent="task", title="Still pending",
+                         status="pending", created_at=old),
+            OAuthState(state_hash="h" * 64, user_id=uid, provider="google", service="gmail",
+                       code_verifier="v", return_to="/", expires_at=now - timedelta(days=2)),
+            AuditLog(owner_user_id=uid, actor="user", action="old",
+                     created_at=now - timedelta(days=400)),
+        ])
+        await db.commit()
+    retention._last_run.clear()
+    async with db_session_factory() as db:
+        assert await retention.prune(db, now) >= 3
+        titles = set(await db.scalars(select(Notification.title)))
+        assert titles == {"Recent", "Still pending"}
+        assert await db.scalar(select(func.count()).select_from(OAuthState)) == 0
+        assert await db.scalar(select(func.count()).select_from(AuditLog)
+                               .where(AuditLog.action == "old")) == 0
+        assert await retention.prune(db, now) == 0  # not again for a while

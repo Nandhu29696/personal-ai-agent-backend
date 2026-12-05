@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, user_rate_limit
 from app.core.database import get_db
 from app.email_agent import service as email
 from app.integrations.connections import get_connection
@@ -92,7 +92,7 @@ async def messages(category: Category | None = Query(None),
     return [MessageOut.model_validate(m) for m in rows]
 
 
-@router.post("/sync")
+@router.post("/sync", dependencies=[Depends(user_rate_limit("email_sync", 10, 600))])
 async def sync_now(current: CurrentUser = Depends(get_current_user),
                    db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     user_id = current.user.id
@@ -103,7 +103,8 @@ async def sync_now(current: CurrentUser = Depends(get_current_user),
     return {"new_messages": new, **await email.overview(db, user_id)}
 
 
-@router.get("/threads/{thread_id}/summary", response_model=InsightOut)
+@router.get("/threads/{thread_id}/summary", response_model=InsightOut,
+            dependencies=[Depends(user_rate_limit("email_summary", 60, 3600))])
 async def summary(thread_id: str, current: CurrentUser = Depends(get_current_user),
                   db: AsyncSession = Depends(get_db)) -> InsightOut:
     try:
@@ -126,7 +127,8 @@ async def tasks_from_thread(thread_id: str, body: TasksRequest,
     return [ApprovalOut.model_validate(a) for a in created]
 
 
-@router.post("/threads/{thread_id}/draft", response_model=DraftOut)
+@router.post("/threads/{thread_id}/draft", response_model=DraftOut,
+             dependencies=[Depends(user_rate_limit("email_draft", 20, 3600))])
 async def draft(thread_id: str, body: DraftRequest,
                 current: CurrentUser = Depends(get_current_user),
                 db: AsyncSession = Depends(get_db)) -> DraftOut:
