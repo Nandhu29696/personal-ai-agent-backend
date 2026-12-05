@@ -76,6 +76,27 @@ async def search(q: str = Query(min_length=2, max_length=100),
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
 
 
+@router.get("/locate", response_model=SearchResult)
+async def locate(latitude: float = Query(ge=-90, le=90), longitude: float = Query(ge=-180, le=180),
+                 timezone: str | None = Query(default=None, max_length=64),
+                 _: CurrentUser = Depends(get_current_user)) -> SearchResult:
+    """Name and time zone for the device's own position ("use my location").
+
+    The device's time zone is used when it's valid; otherwise the forecast's. If the town
+    can't be named, the place is still usable as "Current location".
+    """
+    lat, lon = round(latitude, 4), round(longitude, 4)
+    name = await open_meteo.reverse(lat, lon)
+    tz = timezone if timezone and is_valid_zone(timezone) else None
+    if tz is None:
+        try:
+            tz = (await open_meteo.forecast(lat, lon)).timezone
+        except open_meteo.WeatherError:
+            tz = "UTC"
+    return SearchResult(name=name or "Current location", latitude=lat, longitude=lon,
+                        timezone=tz if is_valid_zone(tz) else "UTC")
+
+
 @router.get("/places", response_model=list[PlaceOut])
 async def list_places(current: CurrentUser = Depends(get_current_user),
                       db: AsyncSession = Depends(get_db)) -> list[PlaceOut]:

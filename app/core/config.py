@@ -170,6 +170,8 @@ class Settings(BaseSettings):
     open_meteo_base_url: str = "https://api.open-meteo.com/v1"
     open_meteo_geocoding_url: str = "https://geocoding-api.open-meteo.com/v1"
     open_meteo_air_url: str = "https://air-quality-api.open-meteo.com/v1"
+    # Turns "use my location" coordinates into a town name (OpenStreetMap Nominatim, city level).
+    reverse_geocoding_url: str = "https://nominatim.openstreetmap.org"
     weather_check_minutes: int = 30
 
     # Email Agent (Gmail)

@@ -54,8 +54,16 @@ class FakeMeteo:
         self.heavy_rain = True
         self.aqi = 40
         self.daily_extra: dict = {}
+        self.reverse_requests: list[httpx.Request] = []
+        self.reverse_fails = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
+        if "nominatim" in str(request.url):
+            self.reverse_requests.append(request)
+            if self.reverse_fails:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"address": {
+                "city": "Leeds", "state": "England", "country": "United Kingdom"}})
         if "geocoding" in str(request.url):
             return httpx.Response(200, json={"results": [
                 {"name": "Leeds", "admin1": "England", "country": "United Kingdom",
@@ -88,6 +96,7 @@ def meteo(monkeypatch) -> FakeMeteo:
     monkeypatch.setattr(open_meteo, "transport", httpx.MockTransport(fake.handler))
     monkeypatch.setattr(open_meteo, "_cache", {})
     monkeypatch.setattr(open_meteo, "_air_cache", {})
+    monkeypatch.setattr(open_meteo, "_reverse_cache", {})
     return fake
 
 
@@ -210,3 +219,42 @@ async def test_weather_agent_through_supervisor(client: AsyncClient, meteo: Fake
     res = (await client.post("/api/v1/agents/ask", headers=h,
                              json={"text": "will it rain?"})).json()
     assert res["results"][0]["summary"].startswith("Home: 12°, light rain · Heavy rain")
+
+
+async def test_locate_names_the_town_from_device_position(client: AsyncClient,
+                                                          meteo: FakeMeteo) -> None:
+    h = await _login(client)
+    res = await client.get("/api/v1/weather/locate", headers=h, params={
+        "latitude": 53.80123456, "longitude": -1.54987654, "timezone": "Europe/London"})
+    assert res.status_code == 200, res.text
+    assert res.json() == {"name": "Leeds, England, United Kingdom", "latitude": 53.8012,
+                          "longitude": -1.5499, "timezone": "Europe/London",
+                          "country_code": None}
+    # Only a ~1 km position is sent out, with no user details.
+    sent = meteo.reverse_requests[0]
+    assert sent.url.params["lat"] == "53.8" and sent.url.params["lon"] == "-1.55"
+    assert "alex" not in str(sent.url) and "alex" not in str(sent.headers)
+    # The same spot again is answered from the cache.
+    await client.get("/api/v1/weather/locate", headers=h,
+                     params={"latitude": 53.801, "longitude": -1.549})
+    assert len(meteo.reverse_requests) == 1
+    # It saves like any searched place.
+    place = await client.post("/api/v1/weather/places", headers=h,
+                              json={"label": "Home", **res.json()})
+    assert place.status_code == 201 and place.json()["is_primary"]
+
+
+async def test_locate_still_works_when_the_town_is_unknown(client: AsyncClient,
+                                                           meteo: FakeMeteo) -> None:
+    h = await _login(client)
+    meteo.reverse_fails = True
+    res = await client.get("/api/v1/weather/locate", headers=h,
+                           params={"latitude": 10.5, "longitude": 20.5, "timezone": "Not/AZone"})
+    assert res.status_code == 200
+    # Falls back to a plain name and the forecast's time zone.
+    assert res.json()["name"] == "Current location" and res.json()["timezone"] == "GMT"
+    assert (await client.get("/api/v1/weather/locate",
+                             params={"latitude": 1, "longitude": 2})).status_code == 401
+    bad = await client.get("/api/v1/weather/locate", headers=h,
+                           params={"latitude": 95, "longitude": 2})
+    assert bad.status_code == 422

@@ -103,6 +103,36 @@ async def search(query: str) -> list[PlaceResult]:
     ]
 
 
+_reverse_cache: dict[tuple[float, float], str | None] = {}
+
+
+async def reverse(latitude: float, longitude: float) -> str | None:
+    """The town at these coordinates ("Leeds, England, United Kingdom"), or None if unknown.
+
+    Asked at city level from OpenStreetMap Nominatim, once per spot (about 1 km), so only a
+    rounded position leaves the server and never anything about the user.
+    """
+    key = (round(latitude, 2), round(longitude, 2))
+    if key in _reverse_cache:
+        return _reverse_cache[key]
+    params: dict[str, str | float] = {"lat": key[0], "lon": key[1], "format": "jsonv2",
+                                      "zoom": 10, "accept-language": "en"}
+    try:
+        async with _client() as c:
+            res = await c.get(f"{get_settings().reverse_geocoding_url}/reverse", params=params,
+                              headers={"User-Agent": "PersonalAIAgent/1.0 (weather places)"})
+        res.raise_for_status()
+        addr = res.json().get("address") or {}
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None  # not cached: try again next time
+    town = next((addr[k] for k in ("city", "town", "village", "municipality", "suburb",
+                                   "county") if addr.get(k)), None)
+    parts = [town, addr.get("state"), addr.get("country")]
+    name = ", ".join(dict.fromkeys(p for p in parts if p)) or None
+    _reverse_cache[key] = name
+    return name
+
+
 async def forecast(latitude: float, longitude: float) -> Forecast:
     key = (round(latitude, 2), round(longitude, 2))
     hit = _cache.get(key)
