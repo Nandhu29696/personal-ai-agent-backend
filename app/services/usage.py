@@ -6,6 +6,7 @@ name their agent directly. Recording never breaks the caller: errors are logged 
 Nothing identifying is stored: hosts, not full URLs; token counts, not text.
 """
 
+import asyncio
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -13,7 +14,7 @@ from contextvars import ContextVar
 from typing import Any
 
 import httpx
-from sqlalchemy import delete
+from sqlalchemy import delete, insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.logging import log
@@ -23,6 +24,15 @@ from app.models.base import utcnow
 # Set by app.main and app.worker; None turns recording off (the default in tests).
 session_factory: async_sessionmaker | None = None
 RETENTION_DAYS = 90
+
+# Rows wait here and are written together: a moment later, or once there are enough. One
+# insert per batch instead of a database connection and transaction per outside call (a
+# Gmail sync makes hundreds), taken while the caller is still holding its own.
+FLUSH_AFTER = 2.0  # seconds
+FLUSH_AT = 100  # rows
+MAX_PENDING = 5000  # if the database is down, keep the newest
+_pending: list[dict[str, Any]] = []
+_flusher: asyncio.Task | None = None
 
 _agent: ContextVar[str] = ContextVar("usage_agent", default="system")
 
@@ -71,20 +81,46 @@ def set_agent(agent: str) -> None:
 async def record(service: str, *, ok: bool, operation: str = "", agent: str | None = None,
                  model: str | None = None, http_status: int | None = None, latency_ms: int = 0,
                  prompt_tokens: int | None = None, completion_tokens: int | None = None) -> None:
-    factory = session_factory
-    if factory is None:
+    if session_factory is None:
         return
+    _pending.append({
+        "occurred_at": utcnow(), "agent": (agent or current_agent())[:32],
+        "service": service[:32], "operation": operation[:120],
+        "model": model[:120] if model else None, "ok": ok, "http_status": http_status,
+        "latency_ms": max(0, latency_ms), "prompt_tokens": int(prompt_tokens or 0),
+        "completion_tokens": int(completion_tokens or 0)})
+    if len(_pending) > MAX_PENDING:
+        del _pending[:len(_pending) - MAX_PENDING]
+    if len(_pending) >= FLUSH_AT:
+        await flush()
+    else:
+        _flush_soon()
+
+
+def _flush_soon() -> None:
+    global _flusher  # noqa: PLW0603 - one timer for the whole process
+    if _flusher is None or _flusher.done():
+        _flusher = asyncio.get_running_loop().create_task(_flush_later())
+
+
+async def _flush_later() -> None:
+    await asyncio.sleep(FLUSH_AFTER)
+    await flush()
+
+
+async def flush() -> None:
+    """Write the waiting rows now. Called before usage is read and when shutting down."""
+    factory = session_factory
+    if factory is None or not _pending:
+        return
+    rows = _pending[:]
+    _pending.clear()
     try:
         async with factory() as db:
-            db.add(ApiUsage(
-                occurred_at=utcnow(), agent=(agent or current_agent())[:32], service=service[:32],
-                operation=operation[:120], model=model[:120] if model else None, ok=ok,
-                http_status=http_status, latency_ms=max(0, latency_ms),
-                prompt_tokens=int(prompt_tokens or 0),
-                completion_tokens=int(completion_tokens or 0)))
+            await db.execute(insert(ApiUsage), rows)
             await db.commit()
     except Exception:  # noqa: BLE001 - usage tracking must never break the real work
-        log.exception("usage_record_failed", service=service)
+        log.exception("usage_record_failed", rows=len(rows))
 
 
 def google_service(url: httpx.URL) -> str:

@@ -116,3 +116,14 @@ async def test_two_tabs_refreshing_together_stay_signed_in(client: AsyncClient) 
     assert first.status_code == 200 and second.status_code == 200
     for t in (first.json(), second.json()):
         assert (await client.get("/api/v1/me", headers=_auth(t))).status_code == 200
+
+
+async def test_one_old_token_cant_be_replayed_over_and_over(client: AsyncClient) -> None:
+    """Even inside the two-tabs window, a third use is a copied token: the sign-in ends."""
+    old = (await _dev_login(client))["refresh_token"]
+    pairs = [await client.post("/api/v1/auth/refresh", json={"refresh_token": old})
+             for _ in range(3)]
+    assert [r.status_code for r in pairs] == [200, 200, 401]
+    for r in pairs[:2]:  # the whole family is ended, the honest tabs too
+        assert (await client.post("/api/v1/auth/refresh", json={
+            "refresh_token": r.json()["refresh_token"]})).status_code == 401

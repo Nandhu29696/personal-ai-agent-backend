@@ -220,6 +220,29 @@ async def test_delete_account_needs_confirmation_and_removes_everything(
     await _register(client, "sam@example.com")
 
 
+async def test_an_account_without_a_password_needs_a_recent_sign_in_to_delete(
+        client: AsyncClient, db_session_factory) -> None:
+    from datetime import timedelta  # noqa: PLC0415
+
+    from sqlalchemy import update  # noqa: PLC0415
+
+    from app.models import AuthSession  # noqa: PLC0415
+    res = await client.post("/api/v1/auth/dev-login", json={"email": "gil@example.com"})
+    h = {"Authorization": f"Bearer {res.json()['access_token']}"}
+    body = {"confirm_email": "gil@example.com"}
+    # Signed in 20 minutes ago (say, a phone left unlocked): sign in again first.
+    async with db_session_factory() as db:
+        await db.execute(update(AuthSession).values(
+            created_at=func.now() - timedelta(minutes=20)))
+        await db.commit()
+    late = await client.post("/api/v1/me/delete", headers=h, json=body)
+    assert late.status_code == 403 and "sign in again" in late.json()["detail"]
+
+    fresh = await client.post("/api/v1/auth/dev-login", json={"email": "gil@example.com"})
+    h = {"Authorization": f"Bearer {fresh.json()['access_token']}"}
+    assert (await client.post("/api/v1/me/delete", headers=h, json=body)).status_code == 204
+
+
 def test_django_style_email_settings() -> None:
     """EMAIL_* names (as in a Django .env) configure the same SMTP settings."""
     s = Settings(_env_file=None, EMAIL_HOST="smtp.gmail.com", EMAIL_PORT="587",

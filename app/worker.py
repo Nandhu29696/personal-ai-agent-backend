@@ -288,6 +288,7 @@ async def main() -> None:
     finally:
         stop.set()
         await heartbeat_task
+        await usage.flush()  # the last few calls' usage
         try:
             await _save_worker_heartbeat(worker_id, worker_started_at, poll, "stopped")
         except Exception:  # noqa: BLE001

@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
@@ -14,7 +17,15 @@ configure_logging()
 settings = get_settings()
 settings.require_safe()  # refuse to start a server with laptop settings
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    yield
+    await usage.flush()  # the last few calls' usage, before the server stops
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Personal AI Agent API",
     version="0.1.0",
     docs_url="/docs" if settings.app_env in {"local", "test"} else None,

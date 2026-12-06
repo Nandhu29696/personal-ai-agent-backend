@@ -4,7 +4,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import roles
@@ -102,6 +102,9 @@ async def start_session(db: AsyncSession, user: User, device_label: str | None) 
 
 # Two tabs refreshing with the same token at once is normal; reuse after this is theft.
 CONCURRENT_REFRESH = timedelta(seconds=10)
+# Inside that window, sign-ins one old token may turn into: the first refresh and one
+# overlapping tab. More is not two tabs: a copied token is being replayed.
+MAX_FROM_ONE_TOKEN = 2
 
 
 async def rotate_session(db: AsyncSession, raw_refresh: str) -> IssuedTokens:
@@ -117,6 +120,11 @@ async def rotate_session(db: AsyncSession, raw_refresh: str) -> IssuedTokens:
     now = utcnow()
     just_rotated = (current.rotated_at is not None and current.revoked_at is None
                     and now - current.rotated_at < CONCURRENT_REFRESH)
+    if just_rotated:
+        issued = await db.scalar(select(func.count()).select_from(AuthSession).where(
+            AuthSession.family_id == current.family_id,
+            AuthSession.created_at >= current.rotated_at))
+        just_rotated = (issued or 0) < MAX_FROM_ONE_TOKEN
     if not just_rotated and (current.rotated_at is not None or current.revoked_at is not None):
         # A refresh token was used twice: assume theft and end the whole family.
         await revoke_family(db, current.family_id)

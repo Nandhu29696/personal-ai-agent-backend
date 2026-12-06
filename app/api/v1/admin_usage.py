@@ -29,7 +29,7 @@ from app.models import (
     User,
 )
 from app.models.base import utcnow
-from app.services import llm
+from app.services import llm, usage
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 admin_only = require_role(roles.ADMIN)
@@ -216,6 +216,7 @@ def _avg(total_ms: float | None, n: int) -> int | None:
 async def usage_report(days: int = Query(default=7, ge=1, le=90),
                        _: CurrentUser = Depends(admin_only),
                        db: AsyncSession = Depends(get_db)) -> UsageOut:
+    await usage.flush()  # include the calls still waiting to be written
     now = utcnow()
     since = now - timedelta(days=days)
     prices = {p.model: p for p in (await db.scalars(select(LlmPrice))).all()}
