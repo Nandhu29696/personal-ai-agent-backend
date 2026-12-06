@@ -46,6 +46,10 @@ SERVICES: dict[str, dict[str, str]] = {
                         "pricing": "Free within Google's quota"},
     "google_account": {"label": "Google sign-in", "purpose": "Sign-in, tokens and account email",
                        "pricing": "Free"},
+    "outlook": {"label": "Microsoft Graph (Outlook)", "purpose": "Read mail and save drafts",
+                "pricing": "Free within Microsoft's limits"},
+    "microsoft_account": {"label": "Microsoft sign-in",
+                          "purpose": "Tokens and account email for Outlook", "pricing": "Free"},
     "open_meteo": {"label": "Open-Meteo", "purpose": "Forecasts and place search",
                    "pricing": "Free for non-commercial use"},
     "news_feeds": {"label": "News RSS feeds", "purpose": "Headlines from BBC, Guardian and others",
@@ -63,18 +67,18 @@ AGENT_SERVICES: dict[str, list[str]] = {
     "task": ["google_calendar"],
     "notification": ["expo_push", "web_push", "smtp", "whatsapp"],
     "weather": ["open_meteo"],
-    "email": ["gmail", "llm"],
+    "email": ["gmail", "outlook", "llm"],
     "news": ["news_feeds", "llm"],
     "travel": ["open_meteo", "llm"],
     "health": ["llm", "open_meteo"],
     "assistant": ["llm", "open_meteo"],
-    "system": ["google_account", "smtp"],
+    "system": ["google_account", "microsoft_account", "smtp"],
 }
 
 EXTRA_AGENTS = {
     "assistant": ("Assistant", "Routes questions to the right agent, runs standing rules and "
                                "builds the morning brief.", ["Ask", "Rules", "Morning brief"]),
-    "system": ("System", "Sign-in, account emails and connecting Google accounts.",
+    "system": ("System", "Sign-in, account emails and connecting Google and Microsoft accounts.",
                ["Sign-in", "Connections"]),
 }
 
@@ -90,6 +94,8 @@ def _configured(key: str) -> bool:
         "gmail": connections.is_configured(),
         "google_calendar": connections.is_configured(),
         "google_account": bool(s.google_web_client_id),
+        "outlook": connections.is_configured("microsoft"),
+        "microsoft_account": connections.is_configured("microsoft"),
         "web_push": bool(s.vapid_private_key),
         "smtp": s.smtp_host not in {"", "127.0.0.1", "localhost"},
         "whatsapp": bool(s.whatsapp_access_token and s.whatsapp_phone_number_id),
@@ -327,6 +333,8 @@ async def usage_report(days: int = Query(default=7, ge=1, le=90),
     endpoints = {"llm": _host(s.llm_base_url), "open_meteo": "api.open-meteo.com",
                  "gmail": "gmail.googleapis.com", "google_calendar": "www.googleapis.com",
                  "google_account": "oauth2.googleapis.com", "expo_push": "exp.host",
+                 "outlook": "graph.microsoft.com",
+                 "microsoft_account": "login.microsoftonline.com",
                  "smtp": s.smtp_host if _configured("smtp") else None,
                  "whatsapp": "graph.facebook.com"}
     services = []

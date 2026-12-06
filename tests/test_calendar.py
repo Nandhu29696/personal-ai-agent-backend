@@ -298,7 +298,7 @@ async def test_disconnect_revokes_at_google(client: AsyncClient, fake_google: Fa
 
 
 async def test_not_configured_server(client: AsyncClient, monkeypatch) -> None:
-    monkeypatch.setattr(connections, "is_configured", lambda: False)
+    monkeypatch.setattr(connections, "is_configured", lambda provider="google": False)
     h = await _login(client)
     res = await client.post("/api/v1/integrations/google/calendar/connect", headers=h, json={})
     assert res.status_code == 503

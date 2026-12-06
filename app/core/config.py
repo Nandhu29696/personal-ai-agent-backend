@@ -102,7 +102,15 @@ class Settings(BaseSettings):
     google_integration_redirect_uri: str = (
         "http://localhost:8000/api/v1/integrations/google/callback"
     )
-    # base64 (url-safe) of 32 random bytes; encrypts stored Google tokens
+    # Outlook mail (Microsoft Graph). An app registration in Microsoft Entra; "common" takes
+    # personal Microsoft accounts and work or school ones.
+    microsoft_client_id: str = ""
+    microsoft_client_secret: str = ""
+    microsoft_tenant: str = "common"
+    microsoft_integration_redirect_uri: str = (
+        "http://localhost:8000/api/v1/integrations/microsoft/callback"
+    )
+    # base64 (url-safe) of 32 random bytes; encrypts stored Google and Microsoft tokens
     token_encryption_key: str = ""
     # Where the OAuth callback may send the browser back to (the app's deep links).
     integration_return_prefixes: Annotated[list[str], NoDecode] = ["personalaiagent://"]
@@ -253,6 +261,9 @@ class Settings(BaseSettings):
                             "(12+ characters)")
         if not self.google_integration_redirect_uri.startswith("https://"):
             problems.append("GOOGLE_INTEGRATION_REDIRECT_URI must use https")
+        if (self.microsoft_client_id
+                and not self.microsoft_integration_redirect_uri.startswith("https://")):
+            problems.append("MICROSOFT_INTEGRATION_REDIRECT_URI must use https")
         if self.llm_base_url and not self.llm_base_url.startswith("https://"):
             problems.append("LLM_BASE_URL must use https")
         if self.smtp_host in {"", "127.0.0.1", "localhost"}:

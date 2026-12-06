@@ -9,7 +9,8 @@ from app.api.deps import CurrentUser, get_current_user, user_rate_limit
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.email_agent import service as email
-from app.integrations.connections import get_connection
+from app.integrations.connections import mail_connections
+from app.integrations.errors import ProviderError
 from app.models.base import utcnow
 from app.schemas.phase1 import ApprovalOut
 from app.services import approvals, llm
@@ -22,8 +23,9 @@ Category = Literal["needs_reply", "bills", "updates", "low_priority", "other"]
 class MessageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    gmail_id: str
+    gmail_id: str  # the provider's message id (Gmail or Outlook)
     thread_id: str
+    source: Literal["gmail", "outlook"] = "gmail"
     from_name: str | None
     from_addr: str | None
     subject: str
@@ -70,11 +72,11 @@ def _errors(exc: Exception) -> HTTPException:
         return HTTPException(status.HTTP_502_BAD_GATEWAY, "The AI model didn't respond properly")
     if isinstance(exc, approvals.ApprovalError):
         return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
-    return HTTPException(status.HTTP_502_BAD_GATEWAY, "Gmail is unavailable right now")
+    return HTTPException(status.HTTP_502_BAD_GATEWAY, "Your mailbox is unavailable right now")
 
 
 HANDLED = (email.EmailUnavailable, LookupError, llm.LLMError, approvals.ApprovalError,
-           email.google.GoogleError, email.httpx.HTTPError)
+           ProviderError, email.httpx.HTTPError)
 
 
 @router.get("/overview")
@@ -92,7 +94,9 @@ async def messages(category: Category | None = Query(None),
                    current: CurrentUser = Depends(get_current_user),
                    db: AsyncSession = Depends(get_db)) -> list[MessageOut]:
     rows = await email.list_messages(db, current.user.id, category)
-    return [MessageOut.model_validate(m) for m in rows]
+    source = await email.sources(db, current.user.id)
+    return [MessageOut.model_validate(m).model_copy(
+        update={"source": source.get(m.connection_id, "gmail")}) for m in rows]
 
 
 class EmailSettingsIn(BaseModel):
@@ -111,12 +115,16 @@ async def update_settings(body: EmailSettingsIn, current: CurrentUser = Depends(
 async def sync_now(current: CurrentUser = Depends(get_current_user),
                    db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     user_id = current.user.id
-    conn = await get_connection(db, user_id, "gmail")
-    if conn is None or conn.status != "active":
-        raise HTTPException(status.HTTP_409_CONFLICT, "Connect Gmail in Settings first")
-    # If the worker syncs this mailbox at the same moment, sync() sees the clash and returns
+    ids = [c.id for c in await mail_connections(db, user_id) if c.status == "active"]
+    if not ids:
+        raise HTTPException(status.HTTP_409_CONFLICT, email.NOT_CONNECTED)
+    # If the worker syncs a mailbox at the same moment, sync() sees the clash and returns
     # 0 instead of failing: the other run has saved the messages.
-    new = await email.sync(db, conn, utcnow())
+    new = 0
+    for connection_id in ids:
+        conn = await db.get(email.Connection, connection_id)  # fresh after a rollback
+        if conn is not None:
+            new += await email.sync(db, conn, utcnow())
     return {"new_messages": new, **await email.overview(db, user_id)}
 
 
@@ -149,7 +157,7 @@ async def tasks_from_thread(thread_id: str, body: TasksRequest,
 async def draft(thread_id: str, body: DraftRequest,
                 current: CurrentUser = Depends(get_current_user),
                 db: AsyncSession = Depends(get_db)) -> DraftOut:
-    """A private draft in the app (L1). Nothing is saved to Gmail."""
+    """A private draft in the app (L1). Nothing is saved to the mailbox."""
     try:
         return DraftOut(**await email.draft_reply(db, current.user, thread_id, body.instructions))
     except HANDLED as exc:
@@ -161,7 +169,8 @@ async def draft(thread_id: str, body: DraftRequest,
 async def save_draft(thread_id: str, body: DraftOut,
                      current: CurrentUser = Depends(get_current_user),
                      db: AsyncSession = Depends(get_db)) -> ApprovalOut:
-    """Propose saving the draft in Gmail (L2). It runs only after approval, and is never sent."""
+    """Propose saving the draft in Gmail or Outlook (L2). It runs only after approval, and is
+    never sent."""
     payload = email.DraftPayload(thread_id=thread_id, to=body.to, subject=body.subject,
                                  body=body.body, in_reply_to=body.in_reply_to)
     try:

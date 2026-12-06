@@ -91,12 +91,13 @@ def test_production_settings_are_checked() -> None:
     unsafe = Settings(_env_file=None, app_env="production", auth_dev_login_enabled=True,
                       cors_allowed_origins=["*"], llm_base_url="http://model.local",
                       jwt_signing_key="change_me_to_a_long_random_value",
-                      token_encryption_key="",
+                      token_encryption_key="", microsoft_client_id="app-id",
                       database_url="postgresql+asyncpg://personal_ai_agent_app:change_me_app@db/personal-ai-agent")
     problems = " ".join(unsafe.production_problems())
     for name in ("JWT_SIGNING_KEY", "TOKEN_ENCRYPTION_KEY", "AUTH_DEV_LOGIN_ENABLED",
                  "CORS_ALLOWED_ORIGINS", "DATABASE_URL", "GOOGLE_INTEGRATION_REDIRECT_URI",
-                 "LLM_BASE_URL", "SMTP_HOST", "WEB_BASE_URL"):
+                 "LLM_BASE_URL", "SMTP_HOST", "WEB_BASE_URL",
+                 "MICROSOFT_INTEGRATION_REDIRECT_URI"):
         assert name in problems
     with pytest.raises(RuntimeError):
         unsafe.require_safe()
@@ -109,6 +110,8 @@ def test_production_settings_are_checked() -> None:
         token_encryption_key="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         database_url="postgresql+asyncpg://app:s3cret@db/personal-ai-agent",
         google_integration_redirect_uri="https://api.example.com/api/v1/integrations/google/callback",
+        microsoft_integration_redirect_uri=(
+            "https://api.example.com/api/v1/integrations/microsoft/callback"),
         web_base_url="https://api.example.com")
     assert safe.production_problems() == []
     assert Settings(_env_file=None, app_env="local").production_problems() == []

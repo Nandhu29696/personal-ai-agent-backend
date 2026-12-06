@@ -22,6 +22,8 @@ os.environ.setdefault("LOGIN_CONFIRM_ENABLED", "false")
 os.environ.setdefault("JWT_SIGNING_KEY", "test-signing-key-that-is-long-enough")
 os.environ.setdefault("GOOGLE_WEB_CLIENT_ID", "test-client.apps.googleusercontent.com")
 os.environ.setdefault("GOOGLE_WEB_CLIENT_SECRET", "test-client-secret")
+os.environ.setdefault("MICROSOFT_CLIENT_ID", "test-microsoft-client")
+os.environ.setdefault("MICROSOFT_CLIENT_SECRET", "test-microsoft-secret")
 # 32 zero bytes, url-safe base64 — test-only key
 os.environ.setdefault("TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 # Tests never reach a real mail server, whatever .env says: a closed local port instead.

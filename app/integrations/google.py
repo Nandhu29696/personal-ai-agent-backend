@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 import httpx
 
 from app.core.config import get_settings
+from app.integrations.errors import ProviderError
 from app.services import usage
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -34,14 +35,14 @@ SCOPES = {
     ],
 }
 
+# The connection is refused unless all of these were granted.
+REQUIRED_SCOPES = SCOPES
+
 transport: httpx.AsyncBaseTransport | None = None
 
 
-class GoogleError(Exception):
-    def __init__(self, message: str, *, reauth: bool = False, stale_token: bool = False) -> None:
-        super().__init__(message)
-        self.reauth = reauth  # the user must connect again
-        self.stale_token = stale_token  # refresh the access token and retry once
+class GoogleError(ProviderError):
+    pass
 
 
 def _client() -> httpx.AsyncClient:

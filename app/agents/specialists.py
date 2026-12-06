@@ -138,20 +138,23 @@ class WeatherAgent(BaseAgent):
 class EmailAgent(BaseAgent):
     name = "email"
     title = "Email Agent"
-    description = "Monitors, organizes, summarizes and drafts email responses. Never sends."
+    description = ("Monitors, organizes, summarizes and drafts email responses (Gmail and "
+                   "Outlook). Never sends.")
     phase = 2
     capabilities = ["triage", "summarize_thread", "extract_action_items", "create_draft"]
-    required_permissions = ["gmail.readonly", "gmail.compose"]
-    max_autonomy = AutonomyLevel.L2_ACT  # saving a draft to Gmail; sending is not a tool
+    required_permissions = [
+        "gmail.readonly", "gmail.compose", "Mail.ReadWrite"]
+    max_autonomy = AutonomyLevel.L2_ACT  # saving a draft to the mailbox; sending is not a tool
 
     async def execute(self, request: AgentRequest, ctx: AgentContext) -> AgentResult:
         data = await email_service.overview(ctx.db, ctx.user_id)
         if data["status"] == "not_connected":
             return AgentResult(agent=self.name, status="ok",
-                               summary="Connect Gmail in Settings to get email summaries.")
+                               summary="Connect Gmail or Outlook in Settings for email "
+                                       "summaries.")
         if data["status"] == "needs_reauth":
             return AgentResult(agent=self.name, status="ok",
-                               summary="Gmail needs reconnecting in Settings.")
+                               summary="Your mailbox needs reconnecting in Settings.")
         c = data["counts"]
         return AgentResult(
             agent=self.name, status="ok",

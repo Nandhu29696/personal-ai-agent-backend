@@ -18,8 +18,8 @@ Personal AI Agent is a personal assistant app run by [operator name and address]
 | Trips you plan: destination, dates, travellers, interests, notes | The Travel Agent | Until you delete the trip or your account |
 | News topics, keywords and muted words | Picking your news | Until you change them |
 | Alert settings, push notification token of your phone, and, if you turn on WhatsApp, your phone number | Sending you alerts on the channels you choose | Until you turn the channel off or delete your account |
-| If you connect Gmail: the sender, subject, date, labels and a short snippet of recent messages, and summaries Personal AI Agent writes | Sorting and summarising your email | The number of days you choose (3, 7, 14 or 30; 14 unless you change it), or until you disconnect Gmail |
-| If you connect Google Calendar or Gmail: access tokens, encrypted with AES-256-GCM | Reading your calendar and email on your behalf | Until you disconnect, which also revokes access at Google |
+| If you connect Gmail or Outlook: the sender, subject, date, labels and a short snippet of recent messages, and summaries Personal AI Agent writes | Sorting and summarising your email | The number of days you choose (3, 7, 14 or 30; 14 unless you change it), or until you disconnect that mailbox |
+| If you connect Google Calendar, Gmail or Outlook: access tokens, encrypted with AES-256-GCM | Reading your calendar and email on your behalf | Until you disconnect, which deletes them (and revokes access at Google) |
 | A log of security-relevant events (for example "password changed") | Protecting your account | Until you delete your account |
 
 Personal AI Agent never stores the full body of your emails, never sends email, never books travel and never makes payments.
@@ -29,6 +29,7 @@ Personal AI Agent never stores the full body of your emails, never sends email, 
 We do not sell your data or use it for advertising. We share only what each service needs to do its job:
 
 - **Google**: sign-in, and Calendar and Gmail if you connect them.
+- **Microsoft**: Outlook mail, if you connect it (Microsoft Graph).
 - **Open-Meteo**: the coordinates of your saved places and trips, to get forecasts.
 - **Expo and Google Firebase / Apple Push Notification service**: your push token and the text of each alert, to deliver push notifications.
 - **Meta (WhatsApp Cloud API)**, only if you turn on WhatsApp: your phone number and alert text.
@@ -44,15 +45,15 @@ In the app, under **Settings → Account**:
 
 - **Email me a copy of my data**: sends a JSON file of everything listed above, minus secrets such as password hashes and tokens.
 - **Change password** and **Sign out of all devices**.
-- **Delete account**: permanently deletes your account and all of the data above straight away, and revokes Personal AI Agent's access to your Google account.
+- **Delete account**: permanently deletes your account and all of the data above straight away, and revokes Personal AI Agent's access to your Google account. Stored Microsoft access is deleted; you can also remove the app in your Microsoft account.
 
-You can disconnect Google Calendar or Gmail in Settings at any time, and turn off any alert channel under Alerts.
+You can disconnect Google Calendar, Gmail or Outlook in Settings at any time, and turn off any alert channel under Alerts.
 
 [Add the rights that apply where you operate, for example under UK GDPR or GDPR: access, correction, deletion, restriction, objection and portability, and the right to complain to a supervisory authority. Add a contact for privacy requests.]
 
 ## Security
 
-Passwords are hashed with Argon2id. Google tokens are encrypted. Connections to our servers use HTTPS. Sign-in attempts are rate-limited and accounts lock after repeated failures.
+Passwords are hashed with Argon2id. Google and Microsoft tokens are encrypted. Connections to our servers use HTTPS. Sign-in attempts are rate-limited and accounts lock after repeated failures.
 
 ## Google user data
 

@@ -213,9 +213,10 @@ class EmailArgs(BaseModel):
 
 async def get_email(ctx: ToolContext, a: EmailArgs) -> ToolResult:
     overview = await email_service.overview(ctx.db, ctx.user_id)
-    if overview["status"] != "connected":
-        return ToolResult({"error": "Gmail isn't connected." if overview["status"] ==
-                           "not_connected" else "Gmail needs reconnecting in Settings."})
+    if overview["status"] != "active":
+        return ToolResult({"error": "No mailbox is connected (Gmail or Outlook)."
+                           if overview["status"] == "not_connected"
+                           else "The mailbox needs reconnecting in Settings."})
     rows = await email_service.list_messages(ctx.db, ctx.user_id, a.category)
     if a.unread_only:
         rows = [m for m in rows if m.is_unread]

@@ -132,6 +132,10 @@ def google_service(url: httpx.URL) -> str:
     return "google_account"  # sign-in, tokens, user info
 
 
+def microsoft_service(url: httpx.URL) -> str:
+    return "outlook" if url.host == "graph.microsoft.com" else "microsoft_account"
+
+
 def http_hooks(service: str | Any) -> dict[str, list]:
     """httpx event hooks recording one row per response. `service` is a name, or a function
     from the request URL to a name."""

@@ -13,7 +13,7 @@ _KEYWORDS: dict[str, tuple[str, ...]] = {
     "task": ("task", "todo", "remind", "deadline", "schedule", "agenda"),
     "notification": ("alert", "notify", "notification", "quiet hours", "whatsapp"),
     "weather": ("weather", "rain", "forecast", "temperature", "umbrella"),
-    "email": ("email", "inbox", "gmail", "reply", "mail"),
+    "email": ("email", "inbox", "gmail", "outlook", "reply", "mail"),
     "news": ("news", "headline", "digest", "article"),
     "travel": ("trip", "travel", "itinerary", "flight", "hotel", "holiday", "vacation"),
     "health": ("health", "water", "drank", "sleep", "slept", "workout", "exercise", "medicine",

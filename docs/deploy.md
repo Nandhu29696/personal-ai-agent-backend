@@ -68,10 +68,11 @@ This writes `deploy/.env.production` with new random database passwords, a JWT s
 
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` and `SMTP_FROM`, from your email provider. Set up SPF and DKIM for the sending domain as the provider describes. Email must work before people sign in with a password: a new browser or phone is confirmed from an emailed link to `WEB_BASE_URL` (already set to `https://` plus your domain). Without SPF and DKIM these emails tend to land in spam.
 - `GOOGLE_WEB_CLIENT_ID` and `GOOGLE_WEB_CLIENT_SECRET`, if you use Google sign-in, Calendar or Gmail.
+- `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET`, if you offer Outlook mail (see step 7).
 - `EXPO_ACCESS_TOKEN`, if you turned on enhanced push security in Expo.
 - `LLM_*` and `WHATSAPP_*`, only if you use them.
 
-**Save a copy of `deploy/.env.production` in your password manager.** Without `TOKEN_ENCRYPTION_KEY`, stored Google access can't be decrypted. Without the database passwords, restoring is harder.
+**Save a copy of `deploy/.env.production` in your password manager.** Without `TOKEN_ENCRYPTION_KEY`, stored Google and Microsoft access can't be decrypted. Without the database passwords, restoring is harder.
 
 ## 6. Start
 
@@ -83,10 +84,11 @@ curl https://api.example.com/health/db        # {"status":"ok"}
 
 `migrate` should show `Exited (0)` and the other services `running`. The API and worker refuse to start if a production setting is unsafe; the reason is in `docker compose ... logs api`.
 
-## 7. Point the app and Google at the server
+## 7. Point the app, Google and Microsoft at the server
 
 - **App:** in personal-ai-agent-mobile's `eas.json`, set `EXPO_PUBLIC_API_BASE_URL` to `https://api.example.com` for the `preview` and `production` profiles. Then build: `npx eas-cli@latest build --profile preview --platform android` gives an APK you can install on any phone.
 - **Google Cloud:** on the Web OAuth client, add the redirect URI `https://api.example.com/api/v1/integrations/google/callback`. `init-env.sh` already set the same value as `GOOGLE_INTEGRATION_REDIRECT_URI`.
+- **Microsoft Entra (Outlook, optional):** in portal.azure.com → App registrations → New registration, choose "Accounts in any organizational directory and personal Microsoft accounts" and add the Web redirect URI `https://api.example.com/api/v1/integrations/microsoft/callback` (`init-env.sh` already set it as `MICROSOFT_INTEGRATION_REDIRECT_URI`). Under API permissions add the delegated Microsoft Graph permissions `offline_access`, `User.Read` and `Mail.ReadWrite`. Don't add `Mail.Send`: Personal AI Agent only saves drafts. Under Certificates & secrets create a client secret, and put the Application (client) ID and the secret in `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET`. The secret expires (at most 24 months): set a reminder to renew it. Some work or school accounts need their administrator to approve the app first.
 - **Google sign-in on the website:** on the same Web OAuth client, add your site (for example `https://example.com`) under **Authorized JavaScript origins**. Without it, Google's "Continue with Google" button shows an error. The website uses the same client ID as the apps (`EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` = `GOOGLE_WEB_CLIENT_ID`).
 
 ## 8. Publish the website

@@ -112,4 +112,4 @@ async def delete_account(db: AsyncSession, user: User) -> None:
     # One statement; ON DELETE CASCADE removes every row that belongs to the user.
     await db.execute(delete(User).where(User.id == user.id))
     await db.commit()
-    log.info("account_deleted", user_id=user_id, google_connections=len(services))
+    log.info("account_deleted", user_id=user_id, connections=len(services))

@@ -65,7 +65,7 @@ class ClimateWatch(Base):
 # ---------- Email Agent ----------
 
 class EmailMessage(Base):
-    """Minimal metadata for one Gmail message. Bodies are never stored."""
+    """Minimal metadata for one Gmail or Outlook message. Bodies are never stored."""
 
     __tablename__ = "email_messages"
     __table_args__ = (
@@ -78,8 +78,8 @@ class EmailMessage(Base):
     connection_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("connections.id", ondelete="CASCADE"), index=True
     )
-    gmail_id: Mapped[str] = mapped_column(String(64))
-    thread_id: Mapped[str] = mapped_column(String(64), index=True)
+    gmail_id: Mapped[str] = mapped_column(String(512))  # the provider's message id
+    thread_id: Mapped[str] = mapped_column(String(512), index=True)
     from_name: Mapped[str | None] = mapped_column(String(200))
     from_addr: Mapped[str | None] = mapped_column(String(320))
     subject: Mapped[str] = mapped_column(String(500), default="")
@@ -115,7 +115,7 @@ class EmailThreadInsight(Base):
     connection_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("connections.id", ondelete="CASCADE")
     )
-    thread_id: Mapped[str] = mapped_column(String(64))
+    thread_id: Mapped[str] = mapped_column(String(512))
     message_count: Mapped[int] = mapped_column(Integer)
     summary: Mapped[list[str]] = mapped_column(JSONB, default=list)
     action_items: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
