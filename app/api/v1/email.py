@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_current_user, user_rate_limit
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.email_agent import service as email
 from app.integrations.connections import get_connection
@@ -81,6 +82,8 @@ async def overview(current: CurrentUser = Depends(get_current_user),
                    db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     data = await email.overview(db, current.user.id)
     data["ai_enabled"] = llm.is_configured("general")
+    # The app refreshes the page on the same schedule the worker syncs (set in .env).
+    data["sync_interval_minutes"] = get_settings().gmail_sync_interval_minutes
     return data
 
 

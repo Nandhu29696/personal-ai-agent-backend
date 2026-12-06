@@ -175,7 +175,9 @@ class Settings(BaseSettings):
     weather_check_minutes: int = 30
 
     # Email Agent (Gmail)
-    gmail_sync_interval_minutes: int = 5
+    # How often Gmail is checked: by the worker, and by an open Email page (which also
+    # reloads its list this often). 1 minute to 1 day.
+    gmail_sync_interval_minutes: int = Field(5, ge=1, le=1440)
     gmail_initial_sync_days: int = 14
 
     # News Agent: RSS feeds are fetched globally, then ranked per user.

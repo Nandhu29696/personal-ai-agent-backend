@@ -419,3 +419,21 @@ async def test_email_agent_through_supervisor(
 
 def test_email_retention_window_is_reasonable() -> None:
     assert timedelta(days=30) > timedelta(days=get_settings().gmail_initial_sync_days)
+
+
+async def test_the_app_is_told_how_often_to_check(client: AsyncClient, fake_gmail: FakeGmail,
+                                                  db_session_factory, monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "gmail_sync_interval_minutes", 15)
+    h = await _login(client)
+    await _connect_and_sync(client, h, db_session_factory)
+    overview = (await client.get("/api/v1/email/overview", headers=h)).json()
+    assert overview["sync_interval_minutes"] == 15
+
+
+def test_the_check_interval_must_be_sensible() -> None:
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+    for bad in (0, 2000):
+        with pytest.raises(ValidationError):
+            Settings(gmail_sync_interval_minutes=bad)
