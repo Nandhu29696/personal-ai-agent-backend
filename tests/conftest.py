@@ -111,3 +111,18 @@ def _fresh_rate_limits() -> None:
     ratelimit.reset()
     from app.integrations import open_meteo  # noqa: PLC0415
     open_meteo._air_cache.clear()  # air quality is cached for 30 minutes
+
+
+EMPTY_FEED = b'<?xml version="1.0"?><rss version="2.0"><channel><title>x</title></channel></rss>'
+
+
+@pytest.fixture(autouse=True)
+def _no_live_news(monkeypatch) -> None:
+    """News is fetched live and cached in memory: every test starts with an empty cache, and
+    feeds answer with no stories unless a test fakes them (never the real internet)."""
+    import httpx  # noqa: PLC0415
+
+    from app.news import service as news  # noqa: PLC0415
+    news.reset()
+    monkeypatch.setattr(news, "transport", httpx.MockTransport(
+        lambda _request: httpx.Response(200, content=EMPTY_FEED)))

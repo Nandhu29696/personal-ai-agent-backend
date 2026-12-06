@@ -1,7 +1,7 @@
 """Climate watch: at most one heads-up a day about major climate news.
 
-It reads the stories the News Agent has already gathered (no extra feeds or model calls)
-and picks the most relevant climate story from the last day: a heatwave, flood, wildfire,
+It reads the News Agent's latest stories (the same short-lived cache, no model calls) and
+picks the most relevant climate story from the last day: a heatwave, flood, wildfire,
 record temperatures, a global-warming report. A story that names the user's own place or
 country comes first and is marked "Near you". Turned on by default for anyone with a saved
 weather place; it can be switched off on the Weather page.
@@ -17,7 +17,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import log
-from app.models import ClimateWatch, NewsStory, SavedPlace
+from app.models import ClimateWatch, SavedPlace
+from app.news import service as news_service
+from app.news.service import Story
 from app.notifications.service import notify
 from app.services.timeutil import user_zone
 
@@ -39,7 +41,7 @@ def _place_words(place: SavedPlace) -> list[str]:
     return [p.strip() for p in place.name.split(",") if len(p.strip()) >= 3][:3]
 
 
-def score(story: NewsStory, words: list[str]) -> tuple[int, bool]:
+def score(story: Story, words: list[str]) -> tuple[int, bool]:
     """How relevant a story is (0 = not a climate story), and whether it names the place."""
     text = f"{story.title} {story.summary or ''}"
     strong = len(STRONG.findall(text))
@@ -51,11 +53,12 @@ def score(story: NewsStory, words: list[str]) -> tuple[int, bool]:
 
 
 async def pick(db: AsyncSession, place: SavedPlace, now: datetime,
-               skip: uuid.UUID | None = None) -> tuple[NewsStory, bool] | None:
-    stories = (await db.scalars(select(NewsStory).where(
-        NewsStory.published_at >= now - WINDOW, NewsStory.topic.in_(TOPICS)))).all()
+               skip: uuid.UUID | None = None) -> tuple[Story, bool] | None:
+    del db  # stories come from the news cache, not the database
+    stories = [s for s in await news_service.latest(now, summaries=False)
+               if s.published_at >= now - WINDOW and s.topic in TOPICS]
     words = _place_words(place)
-    best: tuple[int, NewsStory, bool] | None = None
+    best: tuple[int, Story, bool] | None = None
     for story in stories:
         if story.id == skip:
             continue

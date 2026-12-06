@@ -176,7 +176,8 @@ class NewsAgent(BaseAgent):
         rows = await news_service.ranked(ctx.db, ctx.user_id, utcnow(), limit=3)
         if not rows:
             return AgentResult(agent=self.name, status="ok",
-                               summary="No stories yet. The next feed check fills this in.")
+                               summary="No stories right now: the news feeds didn't "
+                                       "answer. Try again in a few minutes.")
         top = [s for s, _ in rows]
         return AgentResult(
             agent=self.name, status="ok",

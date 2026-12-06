@@ -148,7 +148,7 @@ async def _email(db: AsyncSession, user_id: uuid.UUID) -> Section | None:
 
 
 async def _news(db: AsyncSession, user_id: uuid.UUID, now: datetime) -> Section | None:
-    rows = await news_service.ranked(db, user_id, now, limit=3)
+    rows = await news_service.ranked(db, user_id, now, limit=3, summaries=False)
     if not rows:
         return None
     return Section("news", "news", "News", [s.title for s, _ in rows])

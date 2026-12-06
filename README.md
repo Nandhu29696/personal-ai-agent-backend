@@ -70,9 +70,10 @@ docs/         Privacy policy draft and launch checklist
 
 **Phase 3: News Agent and WhatsApp**
 
-- News: public RSS feeds from BBC, The Guardian, NPR, Al Jazeera and Ars Technica across 8 topics. The same story from several outlets is merged into one, with a link to every source.
+- News: public RSS feeds from BBC, The Guardian, NPR, Al Jazeera and Ars Technica across 8 topics. The same story from several outlets is merged into one, with a link to every source. News isn't stored: the feeds are fetched when someone reads (the News page, the assistant, the brief, the digest) and kept in memory for `NEWS_REFRESH_MINUTES` (10 by default).
 - Ranking for each user by topics and keywords, with muted words hidden. Stories that mention one of your saved places are flagged, for example "Mentions Leeds (Home)".
-- Summaries come from the model gateway, with feed text treated as untrusted, or from the best source snippet when no model is set up.
+- Summaries come from the model gateway (written in the background after a fetch and remembered in memory), with feed text treated as untrusted, or from the best source snippet when no model is set up.
+- Download: the News page saves the latest stories (for you, or one topic) as a PDF with links to the articles, through a link that works for 5 minutes.
 - Daily digest at the time you choose, once per day, on the channels you route News to (email by default).
 - WhatsApp: a third alert channel via Meta's WhatsApp Cloud API and approved templates. You verify your number with a 6-digit code first. Codes are stored hashed, expire after 10 minutes and allow 5 attempts. You can opt out at any time, which forgets the number.
 - "What goes where" on the Alerts screen sends each agent's alerts to push, email and/or WhatsApp.

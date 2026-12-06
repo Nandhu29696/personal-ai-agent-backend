@@ -196,7 +196,8 @@ class Settings(BaseSettings):
     gmail_initial_sync_days: int = 14
 
     # News Agent: RSS feeds are fetched globally, then ranked per user.
-    news_refresh_minutes: int = 30
+    # News isn't stored: the feeds are fetched when someone reads and kept this long in memory.
+    news_refresh_minutes: int = Field(10, ge=1, le=120)
     news_max_age_hours: int = 48
     news_llm_summaries_per_run: int = 20
 

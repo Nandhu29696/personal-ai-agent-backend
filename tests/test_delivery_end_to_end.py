@@ -25,7 +25,8 @@ from sqlalchemy import select
 
 from app import worker
 from app.core.config import get_settings
-from app.models import Device, NewsStory, Notification, User, WebPushSubscription
+from app.models import Device, Notification, User, WebPushSubscription
+from app.news import service as news
 from app.notifications import channels
 from app.weather.climate import watch_due
 from tests.test_weather import FakeMeteo, _add_leeds, _login, meteo  # noqa: F401
@@ -152,11 +153,11 @@ async def test_climate_alert_reaches_every_channel_with_its_link(
             p256dh=_b64(browser.public_key().public_bytes(
                 serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)),
             auth=_b64(secret)))
-        db.add(NewsStory(cluster_key="leeds-flood", topic="climate",
-                         title="Flood warnings issued for Leeds as rivers rise",
-                         summary="Rivers are expected to peak tonight.",
-                         sources=[{"name": "Example", "url": STORY}],
-                         published_at=noon - timedelta(hours=1)))
+        news.seed([news.Story(id=news.story_id(STORY), topic="climate",
+                              title="Flood warnings issued for Leeds as rivers rise",
+                              summary="Rivers are expected to peak tonight.",
+                              sources=[{"name": "Example", "url": STORY}],
+                              published_at=noon - timedelta(hours=1))])
         await db.commit()
 
     # The worker's job runner, at a fixed noon so the "not before 8am" rule can't interfere.

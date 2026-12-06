@@ -22,7 +22,6 @@ from app.models.phase3 import (
     JobRun,
     NewsDigest,
     NewsPreference,
-    NewsStory,
     RequestLog,
     WorkerHeartbeat,
 )
@@ -81,7 +80,6 @@ __all__ = [
     "MedicationDose",
     "NewsDigest",
     "NewsPreference",
-    "NewsStory",
     "OAuthState",
     "Notification",
     "NotificationPreference",

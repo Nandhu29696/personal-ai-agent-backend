@@ -30,8 +30,8 @@ _SECRET_MARKERS = ("hash", "token", "secret", "verifier", "cipher", "password")
 # Web Push subscription keys and endpoint: enough to send to the browser, so never exported.
 _SECRET_COLUMNS = {"p256dh", "auth", "endpoint"}
 _OWNER_COLUMNS = ("owner_user_id", "user_id")
-# Shared, non-personal data (news stories) and server bookkeeping aren't the user's data.
-_SKIP_TABLES = {"news_stories", "job_runs", "alembic_version"}
+# Server bookkeeping isn't the user's data.
+_SKIP_TABLES = {"job_runs", "alembic_version"}
 
 
 def _is_secret(column: str) -> bool:
@@ -80,8 +80,8 @@ async def export_data(db: AsyncSession, user: User) -> dict[str, Any]:
         rows = (await db.execute(select(table).where(table.c[owner] == user.id))).mappings()
         data[table.name] = [_row(row, user.id) for row in rows]
     data["note"] = ("Secrets such as password hashes, sign-in tokens and Google tokens are "
-                    "not included. News stories are public and shared, so only your news "
-                    "preferences and digests are listed.")
+                    "not included. News isn't stored, so only your news preferences and the "
+                    "days a digest was sent are listed.")
     return data
 
 

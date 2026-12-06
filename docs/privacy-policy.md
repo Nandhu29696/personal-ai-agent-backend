@@ -37,7 +37,7 @@ We do not sell your data or use it for advertising. We share only what each serv
 - **Our AI model provider** [name], only if we have enabled one: the text needed for a task, such as email subjects and snippets or your trip details. We use it only to produce your summaries and plans. [State whether the provider keeps or trains on this data.]
 - **Our hosting provider** [name], where the database runs.
 
-News stories come from public RSS feeds. Fetching them shares nothing about you.
+News stories come from public RSS feeds. Fetching them shares nothing about you. News isn't stored: it is fetched when you read it and kept in memory for a few minutes.
 
 ## Your choices and rights
 

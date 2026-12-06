@@ -6,7 +6,8 @@ from httpx import AsyncClient
 from sqlalchemy import select
 
 from app.integrations.open_meteo import AirQuality, Day
-from app.models import NewsStory, Notification
+from app.models import Notification
+from app.news import service as news
 from app.weather import climate, rules
 from app.weather.service import check_due_places
 from tests.test_weather import FakeMeteo, _add_leeds, _login, meteo  # noqa: F401
@@ -83,11 +84,11 @@ async def test_climate_alerts_sent_once_uv_stays_on_page(
 
 async def _story(db_session_factory, title: str, topic: str = "climate",
                  hours_ago: int = 2, base: datetime | None = None) -> None:
-    async with db_session_factory() as db:
-        db.add(NewsStory(cluster_key=title[:60], title=title, topic=topic, summary="Details.",
-                         sources=[{"name": "The Guardian", "url": f"https://x.test/{title[:8]}"}],
-                         published_at=(base or datetime.now(UTC)) - timedelta(hours=hours_ago)))
-        await db.commit()
+    del db_session_factory  # news lives in the in-memory cache, not the database
+    url = f"https://x.test/{title[:8]}"
+    news.seed([news.Story(id=news.story_id(url), title=title, topic=topic, summary="Details.",
+                          sources=[{"name": "The Guardian", "url": url}],
+                          published_at=(base or datetime.now(UTC)) - timedelta(hours=hours_ago))])
 
 
 async def test_climate_watch_prefers_local_story_once_a_day(

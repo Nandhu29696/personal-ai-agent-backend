@@ -35,7 +35,7 @@ from app.health.smart import weekly_reports
 from app.integrations import calendar_sync
 from app.models import JobExecution, JobRun, Notification, Reminder, WorkerHeartbeat
 from app.models.base import utcnow
-from app.news.service import digests_due, refresh_job
+from app.news.service import digests_due
 from app.notifications.service import deliver, notify_for_reminder
 from app.services import approvals, retention, usage
 from app.travel.service import check_trips
@@ -257,7 +257,6 @@ SLOW_JOBS: list[Job] = [
     ("weather_alerts", "weather", check_due_places),
     ("climate_watch", "climate_watch", climate_watch_due),
     ("emails_synced", "gmail", sync_due),
-    ("news_stories_updated", "news_refresh", refresh_job),
     ("news_digests", "news_digest", digests_due),
     ("travel_alerts", "travel", check_trips),
     ("health_reports", "health_week", weekly_reports),

@@ -333,7 +333,7 @@ def test_time_critical_jobs_are_in_the_fast_loop() -> None:
     fast = {name for _, name, _ in worker.FAST_JOBS}
     slow = {name for _, name, _ in worker.SLOW_JOBS}
     assert fast == {"reminders", "health", "deliver"}
-    assert not fast & slow and {"gmail", "news_refresh", "weather", "brief"} <= slow
+    assert not fast & slow and {"gmail", "news_digest", "weather", "brief"} <= slow
 
 
 # ---------- health ----------

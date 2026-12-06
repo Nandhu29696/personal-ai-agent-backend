@@ -3,7 +3,7 @@
 This puts the whole backend on one server with Docker Compose:
 
 - **Caddy** serves HTTPS on ports 80 and 443 and gets a Let's Encrypt certificate automatically.
-- **api** is the FastAPI app. **worker** runs reminders, alerts, Gmail sync, news and trips.
+- **api** is the FastAPI app. **worker** runs reminders, alerts, mail sync, the news digest and trips.
 - **postgres** is PostgreSQL 16 with two roles. Migrations run as `personal_ai_agent_admin`; the app runs as `personal_ai_agent_app`, which can't change the schema.
 - **migrate** applies database migrations on every start, before the API and worker start.
 - **backup** dumps the database every night and keeps 14 days of dumps.

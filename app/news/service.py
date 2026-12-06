@@ -1,27 +1,30 @@
-"""News Agent runtime: fetch feeds, merge duplicate stories, summarise, rank and digest.
+"""News Agent runtime: fetch feeds live, merge duplicate stories, summarise, rank and digest.
 
-Feeds are fetched once for everyone (public data). Ranking and digests are per user.
-Feed text is untrusted: it is cleaned to plain text, shown as-is, and only reaches the
-model inside <article> tags. Every story keeps links to all of its sources.
+News isn't stored. The feeds are fetched when someone asks (the News page, the assistant,
+the morning brief, the daily digest) and kept in memory for a few minutes, so everyone
+reading at the same time shares one fetch. Ranking is per user. Feed text is untrusted: it
+is cleaned to plain text, shown as-is, and only reaches the model inside <article> tags.
+Every story keeps links to all of its sources.
 """
 
 import asyncio
-import hashlib
 import time
 import uuid
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import feedparser
 import httpx
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.logging import log
-from app.models import JobRun, NewsDigest, NewsPreference, NewsStory, Profile, SavedPlace
+from app.models import NewsDigest, NewsPreference, Profile, SavedPlace
 from app.news.feeds import DEFAULT_TOPICS, FEEDS, Feed
 from app.news.text import SAME_STORY, Ranked, clean, rank, similarity, tokens
 from app.notifications.service import notify
@@ -29,11 +32,10 @@ from app.services import llm, usage
 from app.services.timeutil import zone
 
 transport: httpx.AsyncBaseTransport | None = None  # tests swap in a MockTransport
-# The row that stops two workers refreshing at once. Not "news_refresh": that's the
-# worker's status row for this job, which it updates while the refresh holds this lock.
-JOB = "news_refresh_lock"
-SUMMARY_SECONDS = 60  # AI summaries stop after this, inside the worker's time limit
 DIGEST_SIZE = 6
+FAILED_RETRY = 60.0  # seconds before trying again after every feed failed
+SUMMARY_SECONDS = 60  # a round of AI summaries stops after this
+MAX_REMEMBERED_SUMMARIES = 500
 
 
 @dataclass
@@ -44,6 +46,51 @@ class Item:
     snippet: str
     published_at: datetime
     image: str | None = None
+
+
+@dataclass
+class Story:
+    """One story, possibly reported by several outlets. Lives only in memory."""
+
+    id: uuid.UUID  # the same story keeps its id across fetches (from its first link)
+    title: str
+    topic: str
+    # [{"name": "BBC News", "url": "...", "snippet": "...", "published_at": "...", "image"?}]
+    sources: list[dict[str, Any]]
+    published_at: datetime
+    summary: str = ""
+    summarized_by: str = "fallback"  # llm | fallback
+    summary_source_count: int = 0
+    _tokens: set[str] = field(default_factory=set, repr=False)
+
+
+def story_id(url: str) -> uuid.UUID:
+    return uuid.uuid5(uuid.NAMESPACE_URL, url)
+
+
+# ---------- the shared, short-lived cache ----------
+
+_stories: list[Story] = []
+_fresh_until = 0.0  # time.monotonic()
+_lock = asyncio.Lock()
+# AI summaries outlive a cache round, so a story isn't summarised again every few minutes:
+# id -> (number of sources summarised, summary).
+_summaries: OrderedDict[uuid.UUID, tuple[int, str]] = OrderedDict()
+_background: set[asyncio.Task[None]] = set()
+
+
+def reset() -> None:
+    """Forget everything (tests, and nothing else)."""
+    global _stories, _fresh_until  # noqa: PLW0603
+    _stories, _fresh_until = [], 0.0
+    _summaries.clear()
+
+
+def seed(stories: list[Story]) -> None:
+    """Add stories to the cache as if just fetched (tests)."""
+    global _stories, _fresh_until  # noqa: PLW0603
+    _stories = [*_stories, *stories]
+    _fresh_until = time.monotonic() + get_settings().news_refresh_minutes * 60
 
 
 def _image(entry: dict) -> str | None:
@@ -58,13 +105,14 @@ def _image(entry: dict) -> str | None:
                  and len(u) <= 600), None)
 
 
-async def _fetch(client: httpx.AsyncClient, feed: Feed, now: datetime) -> list[Item]:
+async def _fetch(client: httpx.AsyncClient, feed: Feed, now: datetime) -> list[Item] | None:
+    """A feed's items, or None if it couldn't be read."""
     try:
         res = await client.get(feed.url, follow_redirects=True)
         res.raise_for_status()
     except httpx.HTTPError as exc:
         log.warning("news_feed_failed", source=feed.source, error=type(exc).__name__)
-        return []
+        return None
     parsed = feedparser.parse(res.content)
     items = []
     for entry in parsed.entries[:40]:
@@ -78,136 +126,149 @@ async def _fetch(client: httpx.AsyncClient, feed: Feed, now: datetime) -> list[I
     return items
 
 
-class StorySummary(BaseModel):
-    summary: str = Field(min_length=1, max_length=400)
+def _quick_summary(story: Story) -> None:
+    """The model's summary if one was written for these sources, else the best snippet."""
+    known = _summaries.get(story.id)
+    if known and known[0] >= len(story.sources):
+        story.summary, story.summarized_by = known[1], "llm"
+        story.summary_source_count = known[0]
+        return
+    best = max((s.get("snippet", "") for s in story.sources), key=len, default="")
+    story.summary = best[:280] + ("…" if len(best) > 280 else "")
+    story.summarized_by, story.summary_source_count = "fallback", len(story.sources)
 
 
-async def _summarise(story: NewsStory, budget: list[int]) -> None:
-    snippets = [s for s in story.sources if s.get("snippet")]
-    if budget[0] > 0 and llm.is_configured("fast") and snippets:
-        budget[0] -= 1
-        try:
-            out = await llm.complete_json(
-                "fast",
-                "You write neutral news summaries for a personal assistant. Using only the "
-                "article snippets, write at most two short sentences on what happened. Don't "
-                "add facts, opinions or links. " + llm.untrusted_rule("article"),
-                "\n\n".join(llm.untrusted("article", f"{s['name']}: {story.title}\n{s['snippet']}",
-                                          800) for s in snippets[:4]),
-                StorySummary,
-            )
-            story.summary, story.summarized_by = out.summary, "llm"
-            story.summary_source_count = len(story.sources)
-            return
-        except (llm.LLMError, llm.LLMNotConfigured):
-            pass
-    if story.summarized_by != "llm":
-        best = max((s.get("snippet", "") for s in story.sources), key=len, default="")
-        story.summary = best[:280] + ("…" if len(best) > 280 else "")
-        story.summary_source_count = len(story.sources)
-
-
-async def refresh(db: AsyncSession, now: datetime, force: bool = False,
-                  summaries: bool = True) -> int:
-    """Fetch every feed, merge into stories. Returns stories created or updated.
-
-    `summaries=False` (a page waiting on it): no AI summaries, only the quick fallback ones;
-    the worker's next run adds the AI ones."""
-    s = get_settings()
-    job = await db.scalar(select(JobRun).where(JobRun.name == JOB)
-                          .with_for_update(skip_locked=True))
-    if job is None:
-        if await db.get(JobRun, JOB) is not None:
-            return 0  # another worker is refreshing right now
-        job = JobRun(name=JOB)
-        db.add(job)
-        await db.flush()
-    if not force and job.last_run_at and job.last_run_at > now - timedelta(
-            minutes=s.news_refresh_minutes):
-        return 0
-
-    cutoff = now - timedelta(hours=s.news_max_age_hours)
-    recent = list((await db.scalars(
-        select(NewsStory).where(NewsStory.published_at >= cutoff))).all())
-    index = [(story, tokens(story.title)) for story in recent]
-    known_urls = {src["url"] for story in recent for src in story.sources}
-
-    sem = asyncio.Semaphore(6)
-    headers = {"User-Agent": "PersonalAIAgentNews/0.1 (+personal news digest)"}
-    async with httpx.AsyncClient(timeout=15, transport=transport, headers=headers,
-                                 event_hooks=usage.http_hooks("news_feeds")) as client:
-        async def one(topic: str, feed: Feed) -> tuple[str, list[Item]]:
-            async with sem:
-                return topic, await _fetch(client, feed, now)
-        results = await asyncio.gather(*(one(t, f) for t, feeds in FEEDS.items() for f in feeds))
-
-    changed: dict[uuid.UUID | str, NewsStory] = {}
+def _merge(results: list[tuple[str, list[Item]]], cutoff: datetime) -> list[Story]:
+    stories: list[Story] = []
+    seen_urls: set[str] = set()
     for topic, items in results:
         for item in items:
-            if item.published_at < cutoff or item.url in known_urls:
+            if item.published_at < cutoff or item.url in seen_urls:
                 continue
-            known_urls.add(item.url)
-            source = {"name": item.source, "url": item.url, "snippet": item.snippet,
-                      "published_at": item.published_at.isoformat()}
+            seen_urls.add(item.url)
+            source: dict[str, Any] = {"name": item.source, "url": item.url,
+                                      "snippet": item.snippet,
+                                      "published_at": item.published_at.isoformat()}
             if item.image:
                 source["image"] = item.image
             item_tokens = tokens(item.title)
             best, best_score = None, 0.0
-            for story, story_tokens in index:
-                score = similarity(item_tokens, story_tokens)
+            for story in stories:
+                score = similarity(item_tokens, story._tokens)
                 if score > best_score:
                     best, best_score = story, score
             if best is not None and best_score >= SAME_STORY:
                 if item.source not in {src["name"] for src in best.sources}:
-                    best.sources = [*best.sources, source]
+                    best.sources.append(source)
                     best.published_at = max(best.published_at, item.published_at)
-                    changed[best.id or best.cluster_key] = best
                 continue
-            story = NewsStory(
-                cluster_key=hashlib.sha256(item.url.encode()).hexdigest(),
-                title=item.title, topic=topic, sources=[source],
-                published_at=item.published_at, summary="", summarized_by="fallback")
-            db.add(story)
-            index.append((story, item_tokens))
-            changed[story.cluster_key] = story
-
-    # Save the stories first, with quick summaries: a slow AI model must not lose them (or
-    # make every tick fetch every feed again).
-    stale = [story for story in changed.values()
-             if story.summarized_by != "llm" or story.summary_source_count < len(story.sources)]
-    for story in stale:
-        await _summarise(story, [0])
-    await db.execute(delete(NewsStory).where(NewsStory.published_at < now - 2 * (now - cutoff)))
-    job.last_run_at = now
-    await db.commit()
-
-    # Then AI summaries, each saved as it's written, until the budget or the time runs out.
-    budget = [s.news_llm_summaries_per_run if summaries else 0]
-    stop_at = time.monotonic() + SUMMARY_SECONDS
-    for story in stale:
-        if budget[0] <= 0 or time.monotonic() > stop_at:
-            break
-        await _summarise(story, budget)
-        await db.commit()
-    return len(changed)
+            stories.append(Story(id=story_id(item.url), title=item.title, topic=topic,
+                                 sources=[source], published_at=item.published_at,
+                                 _tokens=item_tokens))
+    for story in stories:
+        _quick_summary(story)
+    return stories
 
 
-async def refresh_job(db: AsyncSession, now: datetime) -> int:
-    return await refresh(db, now)
+async def _fetch_all(now: datetime) -> tuple[list[Story], bool]:
+    """Every feed, merged into stories, and whether any feed answered."""
+    cutoff = now - timedelta(hours=get_settings().news_max_age_hours)
+    sem = asyncio.Semaphore(6)
+    headers = {"User-Agent": "PersonalAIAgentNews/0.1 (+personal news digest)"}
+    async with httpx.AsyncClient(timeout=15, transport=transport, headers=headers,
+                                 event_hooks=usage.http_hooks("news_feeds")) as client:
+        async def one(topic: str, feed: Feed) -> tuple[str, list[Item] | None]:
+            async with sem:
+                return topic, await _fetch(client, feed, now)
+        results = await asyncio.gather(*(one(t, f) for t, feeds in FEEDS.items() for f in feeds))
+    answered = [(topic, items) for topic, items in results if items is not None]
+    return _merge(answered, cutoff), bool(answered)
 
 
-async def refresh_if_stale(db: AsyncSession, now: datetime) -> None:
-    """Fetch now if the worker hasn't for a while (e.g. it isn't running), so the feed
-    is never days old. Never raises: a stale feed is better than an error."""
-    job = await db.get(JobRun, JOB)
-    if job and job.last_run_at and job.last_run_at > now - timedelta(
-            minutes=get_settings().news_refresh_minutes):
-        return
+async def latest(now: datetime, force: bool = False, summaries: bool = True) -> list[Story]:
+    """The current stories: from the cache while it's fresh, else fetched now. If every
+    feed fails, the last stories stay (a stale list beats an empty page) and the next try
+    comes a minute later.
+
+    `summaries`: afterwards, write AI summaries in the background for the next reader."""
+    global _stories, _fresh_until  # noqa: PLW0603
+    if not force and time.monotonic() < _fresh_until:
+        return _stories
+    async with _lock:
+        if not force and time.monotonic() < _fresh_until:
+            return _stories  # someone else fetched while this one waited
+        stories, answered = await _fetch_all(now)
+        if answered:
+            _stories = stories
+            _fresh_until = time.monotonic() + get_settings().news_refresh_minutes * 60
+        else:
+            _fresh_until = time.monotonic() + FAILED_RETRY
+        if answered and summaries:
+            _summarise_later(stories)
+    return _stories
+
+
+class StorySummary(BaseModel):
+    summary: str = Field(min_length=1, max_length=400)
+
+
+async def summarise(story: Story) -> bool:
+    """Ask the model for a short neutral summary. False if it couldn't."""
+    snippets = [s for s in story.sources if s.get("snippet")]
+    if not snippets or not llm.is_configured("fast"):
+        return False
     try:
-        await refresh(db, now, summaries=False)  # a page is waiting: no AI summaries here
-    except Exception:  # noqa: BLE001
-        await db.rollback()
-        log.exception("news_refresh_on_read_failed")
+        out = await llm.complete_json(
+            "fast",
+            "You write neutral news summaries for a personal assistant. Using only the "
+            "article snippets, write at most two short sentences on what happened. Don't "
+            "add facts, opinions or links. " + llm.untrusted_rule("article"),
+            "\n\n".join(llm.untrusted("article", f"{s['name']}: {story.title}\n{s['snippet']}",
+                                      800) for s in snippets[:4]),
+            StorySummary,
+        )
+    except (llm.LLMError, llm.LLMNotConfigured):
+        return False
+    story.summary, story.summarized_by = out.summary, "llm"
+    story.summary_source_count = len(story.sources)
+    _summaries[story.id] = (len(story.sources), out.summary)
+    _summaries.move_to_end(story.id)
+    while len(_summaries) > MAX_REMEMBERED_SUMMARIES:
+        _summaries.popitem(last=False)
+    return True
+
+
+async def summarise_some(stories: list[Story]) -> int:
+    """AI summaries for the newest stories that lack one, within a budget and a time limit."""
+    budget = get_settings().news_llm_summaries_per_run
+    stop_at = time.monotonic() + SUMMARY_SECONDS
+    todo = sorted((s for s in stories if s.summarized_by != "llm"
+                   or s.summary_source_count < len(s.sources)),
+                  key=lambda s: s.published_at, reverse=True)
+    done = 0
+    for story in todo[:budget]:
+        if time.monotonic() > stop_at:
+            break
+        try:
+            done += await asyncio.wait_for(summarise(story), max(1.0, stop_at - time.monotonic()))
+        except TimeoutError:
+            break
+    return done
+
+
+def _summarise_later(stories: list[Story]) -> None:
+    if not llm.is_configured("fast"):
+        return
+
+    async def run() -> None:
+        try:
+            await summarise_some(stories)
+        except Exception:  # noqa: BLE001 - summaries are a nice-to-have
+            log.exception("news_summaries_failed")
+
+    task = asyncio.get_running_loop().create_task(run())
+    _background.add(task)
+    task.add_done_callback(_background.discard)
 
 
 # ---------- per user ----------
@@ -222,19 +283,19 @@ async def get_preferences(db: AsyncSession, user_id: uuid.UUID) -> NewsPreferenc
 
 
 async def ranked(db: AsyncSession, user_id: uuid.UUID, now: datetime, topic: str | None = None,
-                 limit: int = 30, max_age: timedelta | None = None, latest: bool = False
-                 ) -> list[tuple[NewsStory, Ranked]]:
-    """Stories for one user. By default the best first (digest, brief); with `latest`, the
-    newest first, and "For you" keeps only the user's topics or keyword and place matches."""
+                 limit: int = 30, max_age: timedelta | None = None, latest_first: bool = False,
+                 summaries: bool = True) -> list[tuple[Story, Ranked]]:
+    """Stories for one user. By default the best first (digest, brief); with `latest_first`,
+    the newest first, and "For you" keeps only the user's topics or keyword and place
+    matches."""
     prefs = await get_preferences(db, user_id)
     places = [(p.label, p.name.split(",")[0].strip()) for p in (await db.scalars(
         select(SavedPlace).where(SavedPlace.owner_user_id == user_id))).all()]
     age = max_age or timedelta(hours=get_settings().news_max_age_hours)
-    q = select(NewsStory).where(NewsStory.published_at >= now - age)
-    if topic:
-        q = q.where(NewsStory.topic == topic)
     out = []
-    for story in (await db.scalars(q)).all():
+    for story in await latest(now, summaries=summaries):
+        if story.published_at < now - age or (topic and story.topic != topic):
+            continue
         r = rank(title=story.title, summary=story.summary, topic=story.topic,
                  source_count=len(story.sources), published_at=story.published_at, now=now,
                  topics=prefs.topics or DEFAULT_TOPICS, keywords=prefs.keywords or [],
@@ -242,17 +303,17 @@ async def ranked(db: AsyncSession, user_id: uuid.UUID, now: datetime, topic: str
         if r is None:
             continue
         mine = story.topic in (prefs.topics or DEFAULT_TOPICS) or r.reason
-        if latest and not topic and not mine:
+        if latest_first and not topic and not mine:
             continue
         out.append((story, r))
-    if latest:
+    if latest_first:
         out.sort(key=lambda sr: sr[0].published_at, reverse=True)
     else:
         out.sort(key=lambda sr: (sr[1].score, sr[0].published_at), reverse=True)
     return out[:limit]
 
 
-def _digest_text(stories: list[NewsStory]) -> str:
+def _digest_text(stories: list[Story]) -> str:
     lines = []
     for story in stories:
         names = ", ".join(dict.fromkeys(s["name"] for s in story.sources))
@@ -263,11 +324,11 @@ def _digest_text(stories: list[NewsStory]) -> str:
 async def build_digest(db: AsyncSession, user_id: uuid.UUID, local_day: date,
                        now: datetime) -> NewsDigest | None:
     top = [s for s, _ in await ranked(db, user_id, now, limit=DIGEST_SIZE,
-                                      max_age=timedelta(hours=24))]
+                                      max_age=timedelta(hours=24), summaries=False)]
     if not top:
         return None
-    digest = NewsDigest(user_id=user_id, digest_date=local_day,
-                        story_ids=[str(s.id) for s in top])
+    # Only that it was sent today: the stories themselves go out in the alert, not stored.
+    digest = NewsDigest(user_id=user_id, digest_date=local_day)
     try:
         async with db.begin_nested():
             db.add(digest)
@@ -313,17 +374,3 @@ async def digests_due(db: AsyncSession, now: datetime) -> int:
 # After finding no stories for someone, wait this long before ranking for them again.
 NOTHING_RETRY = timedelta(minutes=30)
 _nothing_until: dict[uuid.UUID, datetime] = {}
-
-
-async def todays_digest(db: AsyncSession, user_id: uuid.UUID,
-                        now: datetime) -> tuple[NewsDigest | None, list[NewsStory]]:
-    tz = (await db.get(Profile, user_id))
-    local_day = now.astimezone(zone(tz.timezone if tz else None)).date()
-    digest = await db.scalar(select(NewsDigest).where(
-        NewsDigest.user_id == user_id, NewsDigest.digest_date == local_day))
-    if digest is None:
-        return None, []
-    ids = [uuid.UUID(i) for i in digest.story_ids]
-    by_id = {s.id: s for s in (await db.scalars(
-        select(NewsStory).where(NewsStory.id.in_(ids)))).all()}
-    return digest, [by_id[i] for i in ids if i in by_id]
