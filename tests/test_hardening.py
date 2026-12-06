@@ -96,7 +96,7 @@ def test_production_settings_are_checked() -> None:
     problems = " ".join(unsafe.production_problems())
     for name in ("JWT_SIGNING_KEY", "TOKEN_ENCRYPTION_KEY", "AUTH_DEV_LOGIN_ENABLED",
                  "CORS_ALLOWED_ORIGINS", "DATABASE_URL", "GOOGLE_INTEGRATION_REDIRECT_URI",
-                 "LLM_BASE_URL", "SMTP_HOST"):
+                 "LLM_BASE_URL", "SMTP_HOST", "WEB_BASE_URL"):
         assert name in problems
     with pytest.raises(RuntimeError):
         unsafe.require_safe()
@@ -108,7 +108,8 @@ def test_production_settings_are_checked() -> None:
         auth_dev_login_enabled=False, smtp_host="smtp.example.com",
         token_encryption_key="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         database_url="postgresql+asyncpg://app:s3cret@db/personal-ai-agent",
-        google_integration_redirect_uri="https://api.example.com/api/v1/integrations/google/callback")
+        google_integration_redirect_uri="https://api.example.com/api/v1/integrations/google/callback",
+        web_base_url="https://api.example.com")
     assert safe.production_problems() == []
     assert Settings(_env_file=None, app_env="local").production_problems() == []
 

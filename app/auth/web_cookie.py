@@ -49,3 +49,23 @@ def read_refresh(request: Request) -> str | None:
     if not is_web(request):
         return None
     return request.cookies.get(get_settings().refresh_cookie_name) or None
+
+
+# A browser that finished an emailed sign-in confirmation keeps its trusted-device token in
+# its own httpOnly cookie, beside the refresh token. It outlives sign-out on purpose.
+DEVICE_COOKIE = "paa_device"
+
+
+def set_device(response: Response, token: str) -> None:
+    s = get_settings()
+    response.set_cookie(
+        key=DEVICE_COOKIE, value=token, max_age=s.trusted_device_days * 24 * 3600,
+        path=COOKIE_PATH, domain=s.refresh_cookie_domain or None,
+        secure=_secure(), httponly=True, samesite="strict",
+    )
+
+
+def read_device(request: Request) -> str | None:
+    if not is_web(request):
+        return None
+    return request.cookies.get(DEVICE_COOKIE) or None

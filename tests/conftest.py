@@ -16,6 +16,9 @@ from sqlalchemy.pool import NullPool
 
 os.environ.setdefault("APP_ENV", "local")
 os.environ.setdefault("AUTH_DEV_LOGIN_ENABLED", "true")
+# Most tests sign in with a password and want tokens straight away; test_login_confirm turns
+# the emailed new-device confirmation on.
+os.environ.setdefault("LOGIN_CONFIRM_ENABLED", "false")
 os.environ.setdefault("JWT_SIGNING_KEY", "test-signing-key-that-is-long-enough")
 os.environ.setdefault("GOOGLE_WEB_CLIENT_ID", "test-client.apps.googleusercontent.com")
 os.environ.setdefault("GOOGLE_WEB_CLIENT_SECRET", "test-client-secret")

@@ -51,6 +51,7 @@
 				request>uri query {
 					delete code
 					delete state
+					delete token
 				}
 				request>headers>Authorization delete
 				request>headers>Cookie delete

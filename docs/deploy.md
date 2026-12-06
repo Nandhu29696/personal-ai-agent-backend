@@ -66,7 +66,7 @@ deploy/scripts/init-env.sh api.example.com
 
 This writes `deploy/.env.production` with new random database passwords, a JWT signing key and a token encryption key. The file is readable only by you, and git ignores it. Then open it (`nano deploy/.env.production`) and fill in:
 
-- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` and `SMTP_FROM`, from your email provider. Set up SPF and DKIM for the sending domain as the provider describes.
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` and `SMTP_FROM`, from your email provider. Set up SPF and DKIM for the sending domain as the provider describes. Email must work before people sign in with a password: a new browser or phone is confirmed from an emailed link to `WEB_BASE_URL` (already set to `https://` plus your domain). Without SPF and DKIM these emails tend to land in spam.
 - `GOOGLE_WEB_CLIENT_ID` and `GOOGLE_WEB_CLIENT_SECRET`, if you use Google sign-in, Calendar or Gmail.
 - `EXPO_ACCESS_TOKEN`, if you turned on enhanced push security in Expo.
 - `LLM_*` and `WHATSAPP_*`, only if you use them.

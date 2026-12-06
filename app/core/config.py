@@ -81,6 +81,11 @@ class Settings(BaseSettings):
     refresh_cookie_domain: str = ""
     # None: Secure in staging/production, plain on a local http:// machine.
     refresh_cookie_secure: bool | None = None
+    # A password sign-in on a device not seen before waits for a link (or code) sent by email.
+    login_confirm_enabled: bool = True
+    trusted_device_days: int = Field(30, ge=1, le=365)
+    # The website's address, for links in emails (the sign-in confirmation link).
+    web_base_url: str = "http://localhost:8081"
 
     cors_allowed_origins: Annotated[list[str], NoDecode] = []
     auth_dev_login_enabled: bool = False
@@ -250,6 +255,8 @@ class Settings(BaseSettings):
             problems.append("LLM_BASE_URL must use https")
         if self.smtp_host in {"", "127.0.0.1", "localhost"}:
             problems.append("SMTP_HOST must point at your email provider")
+        if not self.web_base_url.startswith("https://"):
+            problems.append("WEB_BASE_URL must be the website's https:// address")
         if not self.rate_limit_enabled:
             problems.append("RATE_LIMIT_ENABLED must be true")
         if any(p.startswith(("http:", "exp:")) for p in self.integration_return_prefixes):
