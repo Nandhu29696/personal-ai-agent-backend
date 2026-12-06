@@ -236,3 +236,25 @@ async def test_feed_is_newest_first_with_images_and_refreshes_when_stale(
                                           "Older chip news"]
     assert feed[0]["image_url"] == "https://img.example/b.jpg"
     assert feed[1]["image_url"] is None
+
+
+async def test_a_model_that_hangs_doesnt_lose_the_new_stories(
+    feeds: FakeFeeds, db_session_factory, monkeypatch
+) -> None:
+    import asyncio
+
+    s = get_settings()
+    monkeypatch.setattr(s, "llm_base_url", "http://llm.test/v1")
+    monkeypatch.setattr(s, "llm_model_fast", "fast-model")
+
+    async def hangs(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(llm, "complete_json", hangs)
+    async with db_session_factory() as db:
+        with pytest.raises(TimeoutError):  # the worker's time limit cuts the job short
+            await asyncio.wait_for(news.refresh(db, datetime.now(UTC)), 1)
+    async with db_session_factory() as db:
+        titles = (await db.scalars(select(NewsStory.title))).all()
+    # Saved with quick summaries before the model was asked; it can add its own later.
+    assert len(titles) == 2

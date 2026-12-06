@@ -191,3 +191,22 @@ async def test_the_models_copy_of_the_brief_has_no_medicine_names(client: AsyncC
     section = next(s for s in for_model.sections if s.key == "health")
     assert section.lines[0] == "1 dose today: 09:00"
     assert "Vitamin" not in " ".join(section.lines)
+
+
+async def test_changing_time_zone_moves_doses_instead_of_doubling_them(
+        client: AsyncClient, db_session_factory) -> None:
+    from app.models.base import utcnow
+    h, med_id = await _schedule(client, db_session_factory)
+    async with db_session_factory() as db:
+        user = await db.scalar(select(User).where(User.email == EMAIL))
+        from zoneinfo import ZoneInfo
+        await health.ensure_doses(db, await db.get(Medication, med_id), ZoneInfo("UTC"), utcnow())
+        await db.commit()
+    res = await client.patch("/api/v1/me", headers=h, json={"timezone": "America/New_York"})
+    assert res.status_code == 200
+    async with db_session_factory() as db:
+        times = (await db.scalars(select(MedicationDose.scheduled_at).where(
+            MedicationDose.owner_user_id == user.id, MedicationDose.status == "pending",
+            MedicationDose.scheduled_at > utcnow()))).all()
+    ny = ZoneInfo("America/New_York")
+    assert times and {t.astimezone(ny).strftime("%H:%M") for t in times} == {"09:00"}

@@ -464,3 +464,20 @@ def test_only_a_real_permission_403_asks_to_reconnect(reason: str, reconnect: bo
     with pytest.raises(google.GoogleError) as caught:
         gmail._check(res)
     assert caught.value.reauth is reconnect
+
+
+async def test_a_huge_backlog_fetches_the_recent_mailbox_instead(
+    client: AsyncClient, fake_gmail: FakeGmail, db_session_factory, monkeypatch
+) -> None:
+    from app.email_agent import service as email_service
+    h = await _login(client)
+    await _connect_and_sync(client, h, db_session_factory)
+    monkeypatch.setattr(email_service, "MAX_INCREMENTAL", 1)
+    fake_gmail.messages["m4"] = _meta("m4", "t4", "Priya <priya@work.example>", "Budget",
+                                      "Could you review the budget sheet?", days_ago=0)
+    fake_gmail.new_ids = ["m4", "gone-1", "gone-2"]  # more than the limit
+    res = (await client.post("/api/v1/email/sync", headers=h)).json()
+    assert res["new_messages"] == 1  # m4, found by listing the recent mailbox
+    async with db_session_factory() as db:
+        state = await db.scalar(select(EmailSyncState))
+    assert state.history_id == "100"  # from the profile: a fresh start, not the history

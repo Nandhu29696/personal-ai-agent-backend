@@ -167,7 +167,9 @@ async def whatsapp_stop(
 
 
 @router.post("/notifications/test", response_model=NotificationOut,
-             dependencies=[Depends(rate_limit("test_alert", 10, 600))])
+             dependencies=[Depends(rate_limit("test_alert", 10, 600)),
+                           Depends(user_rate_limit("test_alert_user", 5, 600)),
+                           Depends(user_rate_limit("test_alert_day", 20, 86400))])
 async def send_test(
     current: CurrentUser = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ) -> NotificationOut:

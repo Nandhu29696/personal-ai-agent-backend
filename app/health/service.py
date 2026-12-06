@@ -91,6 +91,17 @@ async def clear_future_doses(db: AsyncSession, med: Medication, now: datetime) -
         MedicationDose.scheduled_at > now))
 
 
+async def replan_for_zone(db: AsyncSession, user_id: uuid.UUID, tz: ZoneInfo,
+                          now: datetime) -> None:
+    """The user's time zone changed: doses still to come were placed for the old one, so
+    plan them again (else both the old and the new times would remind)."""
+    meds = (await db.scalars(select(Medication).where(
+        Medication.owner_user_id == user_id, Medication.active.is_(True)))).all()
+    for med in meds:
+        await clear_future_doses(db, med, now)
+        await ensure_doses(db, med, tz, now)
+
+
 async def record_dose(db: AsyncSession, dose: MedicationDose, status: str,
                       now: datetime) -> None:
     """Mark a dose taken or skipped; taking one counts down the pills and may warn."""

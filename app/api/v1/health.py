@@ -816,6 +816,9 @@ async def sync(body: SyncIn, current: CurrentUser = Depends(get_current_user),
             "data": data,
             "source": body.source, "external_id": item.external_id, "created_at": now,
         })
+    # One row per record: the phone can send the same one twice (a re-read daily total), and
+    # Postgres refuses to update one row twice in a single upsert, failing the whole sync.
+    rows = list({r["external_id"]: r for r in rows}.values())
     for i in range(0, len(rows), 500):
         stmt = insert(HealthLog).values(rows[i:i + 500])
         await db.execute(stmt.on_conflict_do_update(

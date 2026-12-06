@@ -7,6 +7,7 @@ model inside <article> tags. Every story keeps links to all of its sources.
 
 import asyncio
 import hashlib
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -28,7 +29,10 @@ from app.services import llm, usage
 from app.services.timeutil import zone
 
 transport: httpx.AsyncBaseTransport | None = None  # tests swap in a MockTransport
-JOB = "news_refresh"
+# The row that stops two workers refreshing at once. Not "news_refresh": that's the
+# worker's status row for this job, which it updates while the refresh holds this lock.
+JOB = "news_refresh_lock"
+SUMMARY_SECONDS = 60  # AI summaries stop after this, inside the worker's time limit
 DIGEST_SIZE = 6
 
 
@@ -167,14 +171,24 @@ async def refresh(db: AsyncSession, now: datetime, force: bool = False,
             index.append((story, item_tokens))
             changed[story.cluster_key] = story
 
-    budget = [s.news_llm_summaries_per_run if summaries else 0]
-    for story in changed.values():
-        if story.summarized_by != "llm" or story.summary_source_count < len(story.sources):
-            await _summarise(story, budget)
-
+    # Save the stories first, with quick summaries: a slow AI model must not lose them (or
+    # make every tick fetch every feed again).
+    stale = [story for story in changed.values()
+             if story.summarized_by != "llm" or story.summary_source_count < len(story.sources)]
+    for story in stale:
+        await _summarise(story, [0])
     await db.execute(delete(NewsStory).where(NewsStory.published_at < now - 2 * (now - cutoff)))
     job.last_run_at = now
     await db.commit()
+
+    # Then AI summaries, each saved as it's written, until the budget or the time runs out.
+    budget = [s.news_llm_summaries_per_run if summaries else 0]
+    stop_at = time.monotonic() + SUMMARY_SECONDS
+    for story in stale:
+        if budget[0] <= 0 or time.monotonic() > stop_at:
+            break
+        await _summarise(story, budget)
+        await db.commit()
     return len(changed)
 
 

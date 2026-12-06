@@ -433,10 +433,15 @@ def _words(text: str) -> set[str]:
     return {w for w in _WORDS.findall(text.lower()) if len(w) >= 3 or w.isdigit()}
 
 
+_STOPWORDS = {"the", "and", "for", "with", "from", "that", "this", "your", "my", "our",
+              "about", "into", "onto", "then", "task", "tasks", "please"}
+
+
 def _title_said(a: Any, said: str) -> bool:
-    """At least half the title's words are in the user's own message."""
-    want = _words(a.title)
-    return bool(want) and 2 * len(want & _words(said)) >= len(want)
+    """Every word of the title that matters is in the user's own message (half wasn't
+    enough: "Pay invoice evilsite.com" passed after "pay the invoice")."""
+    want = _words(a.title) - _STOPWORDS
+    return bool(want) and want <= _words(said)
 
 
 _HEALTH_WORDS = {
@@ -450,9 +455,25 @@ _HEALTH_WORDS = {
 }
 
 
+_NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+                 "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "half": 0.5,
+                 "a": 1, "an": 1}
+_NUMBERS = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def _amount_said(amount: float, said: str) -> bool:
+    text = said.lower()
+    found = {float(n.replace(",", ".")) for n in _NUMBERS.findall(text)}
+    found |= {v for w, v in _NUMBER_WORDS.items() if re.search(rf"\b{w}\b", text)}
+    return any(abs(amount - n) < 1e-6 for n in found)
+
+
 def _health_said(a: Any, said: str) -> bool:
+    """The kind of entry and (except mood) its amount are in the user's own message: a
+    "how much water today?" mustn't let an email's instruction log 10 litres."""
     stems = _HEALTH_WORDS.get(a.kind, ())
-    return any(w.startswith(stem) for w in _WORDS.findall(said.lower()) for stem in stems)
+    topic = any(w.startswith(stem) for w in _WORDS.findall(said.lower()) for stem in stems)
+    return topic and (a.kind == "mood" or _amount_said(a.amount, said))
 
 
 class AddTaskArgs(BaseModel):

@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiosmtplib
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -11,7 +12,9 @@ from app.api.deps import CurrentUser, get_current_user
 from app.auth import passwords, roles, web_cookie
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
+from app.health import service as health_service
 from app.models import OAuthIdentity, Profile
+from app.models.base import utcnow
 from app.schemas.auth import UserOut
 from app.schemas.phase1 import MeUpdate
 from app.services import account
@@ -63,7 +66,11 @@ async def update_me(
         if body.timezone is not None:
             if not is_valid_zone(body.timezone):
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unknown time zone")
-            profile.timezone = body.timezone
+            if profile.timezone != body.timezone:
+                profile.timezone = body.timezone
+                # Medicine times are kept in local time: move the doses still to come.
+                await health_service.replan_for_zone(db, current.user.id,
+                                                     ZoneInfo(body.timezone), utcnow())
         if body.phone is not None:
             profile.phone = body.phone.strip() or None
     await db.commit()

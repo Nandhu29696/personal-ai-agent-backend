@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, user_rate_limit
 from app.assistant import engine
 from app.core.config import get_settings
 from app.core.database import SessionLocal, get_db
@@ -56,7 +56,8 @@ def _sse(event: dict) -> bytes:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
 
 
-@router.post("/chat", dependencies=[Depends(rate_limit("assistant_chat", 30, 60))])
+@router.post("/chat", dependencies=[Depends(rate_limit("assistant_chat", 30, 60)),
+                                    Depends(user_rate_limit("assistant_chat_user", 20, 60))])
 async def chat(body: ChatIn, current: CurrentUser = Depends(get_current_user),
                db: AsyncSession = Depends(get_db)) -> StreamingResponse:
     if not llm.is_configured("assistant"):

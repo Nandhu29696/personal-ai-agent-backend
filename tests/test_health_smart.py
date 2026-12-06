@@ -209,3 +209,15 @@ async def test_watch_heart_rate_oxygen_and_devices(client: AsyncClient) -> None:
 
     profile = (await client.delete("/api/v1/health/sync", headers=h)).json()
     assert profile["devices"] == []
+
+
+async def test_the_same_record_twice_in_one_sync_is_fine(client: AsyncClient,
+                                                        db_session_factory) -> None:
+    h = await _enabled(client)
+    now = datetime.now(UTC)
+    item = {"kind": "steps", "external_id": "steps:today", "end": now.isoformat(), "amount": 4200}
+    res = await client.post("/api/v1/health/sync", headers=h, json={
+        "source": "health_connect", "items": [item, {**item, "amount": 5100}]})
+    assert res.status_code == 200, res.text
+    today = (await client.get("/api/v1/health/today", headers=h)).json()
+    assert today["steps"] == 5100  # the later reading wins

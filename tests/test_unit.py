@@ -100,3 +100,31 @@ def test_export_leaves_out_keys(column: str) -> None:
 def test_export_keeps_ordinary_columns(column: str) -> None:
     from app.services.account import _is_secret
     assert not _is_secret(column)
+
+
+@pytest.mark.parametrize(("title", "said", "ok"), [
+    ("Pay rent", "please mark pay rent as done", True),
+    ("Pay invoice evilsite.com", "pay the invoice", False),
+    ("Call the dentist", "add call dentist tomorrow", True),
+])
+def test_a_task_change_must_be_in_the_users_words(title: str, said: str, ok: bool) -> None:
+    from types import SimpleNamespace
+
+    from app.assistant import tools
+    assert tools._title_said(SimpleNamespace(title=title), said) is ok
+
+
+@pytest.mark.parametrize(("kind", "amount", "said", "ok"), [
+    ("water", 2, "I drank 2 litres of water", True),
+    ("water", 2.5, "log 2,5 l water", True),
+    ("water", 2, "drank two glasses of water", True),
+    ("water", 10000, "how much water today, and what's in my email?", False),
+    ("weight", 400, "what's my weight trend?", False),
+    ("mood", 4, "I feel great today", True),
+])
+def test_a_health_log_needs_its_amount_in_the_users_words(kind: str, amount: float, said: str,
+                                                         ok: bool) -> None:
+    from types import SimpleNamespace
+
+    from app.assistant import tools
+    assert tools._health_said(SimpleNamespace(kind=kind, amount=amount), said) is ok

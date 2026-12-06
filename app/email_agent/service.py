@@ -29,6 +29,10 @@ from app.notifications.service import notify
 from app.services import approvals, llm
 
 RETENTION_DAYS = 30
+# More new messages than this since the last sync (the worker was off for days, say): fetch
+# the recent mailbox afresh instead, which is bounded, rather than every message one by one.
+MAX_INCREMENTAL = 300
+SAVE_EVERY = 25  # new messages are saved in chunks, so a run cut short keeps its progress
 
 
 class EmailUnavailable(Exception):
@@ -78,6 +82,8 @@ async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
                     db, conn, lambda t: gmail.history_added(t, state.history_id or ""))
             except gmail.HistoryExpired:
                 full = True
+            else:
+                full = len(ids) > MAX_INCREMENTAL
         if full:
             days = get_settings().gmail_initial_sync_days
             history_id = await _call(db, conn, gmail.profile_history_id)
@@ -114,6 +120,8 @@ async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
                 log.warning("gmail_message_skipped", error=type(exc).__name__)
                 continue
             inserted += 1
+            if inserted % SAVE_EVERY == 0:
+                await db.commit()  # the stored ones count as known next time
             if row.category == "needs_reply" and not full:
                 new_needing_reply.append(row)
 

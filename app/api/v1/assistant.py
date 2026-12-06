@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentUser, get_current_user
+from app.api.deps import CurrentUser, get_current_user, user_rate_limit
 from app.assistant import brief as brief_service
 from app.assistant import rules as rule_service
 from app.core.database import get_db
@@ -79,7 +79,9 @@ async def read_brief(current: CurrentUser = Depends(get_current_user),
 
 
 @router.post("/brief/now", response_model=BriefOut,
-             dependencies=[Depends(rate_limit("brief_send", 5, 3600))])
+             dependencies=[Depends(rate_limit("brief_send", 5, 3600)),
+                           Depends(user_rate_limit("brief_send_user", 5, 3600)),
+                           Depends(user_rate_limit("brief_send_day", 10, 86400))])
 async def send_brief(current: CurrentUser = Depends(get_current_user),
                      db: AsyncSession = Depends(get_db)) -> BriefOut:
     """Build and send the brief now, on the channels chosen for "Morning brief"."""
@@ -174,7 +176,8 @@ async def list_rules(current: CurrentUser = Depends(get_current_user),
 
 
 @router.post("/rules/parse", response_model=DraftOut,
-             dependencies=[Depends(rate_limit("rule_parse", 30, 3600))])
+             dependencies=[Depends(rate_limit("rule_parse", 30, 3600)),
+                           Depends(user_rate_limit("rule_parse_user", 30, 3600))])
 async def parse_rule(body: ParseIn, _: CurrentUser = Depends(get_current_user)) -> DraftOut:
     """Plain English to a draft rule. Nothing is saved: the app shows it for confirmation."""
     try:

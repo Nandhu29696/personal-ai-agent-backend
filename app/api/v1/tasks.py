@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.specialists import TaskAgent
-from app.api.deps import CurrentUser, get_current_user, reject_nulls_for_required
+from app.api.deps import CurrentUser, get_current_user, reject_nulls_for_required, user_rate_limit
 from app.core.database import get_db
 from app.core.logging import log
 from app.integrations import calendar_sync
@@ -210,7 +210,9 @@ async def calendar(
     )
 
 
-@router.post("/calendar/sync", response_model=CalendarOut)
+# Each sync calls Google Calendar, whose quota the whole app shares.
+@router.post("/calendar/sync", response_model=CalendarOut,
+             dependencies=[Depends(user_rate_limit("calendar_sync", 6, 600))])
 async def calendar_sync_now(
     current: CurrentUser = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ) -> CalendarOut:
@@ -220,7 +222,8 @@ async def calendar_sync_now(
     return await calendar(now - timedelta(days=1), now + timedelta(days=30), current, db)
 
 
-@router.put("/calendar/settings", response_model=CalendarOut)
+@router.put("/calendar/settings", response_model=CalendarOut,
+             dependencies=[Depends(user_rate_limit("calendar_settings", 10, 600))])
 async def calendar_settings(
     body: CalendarSettingsIn,
     current: CurrentUser = Depends(get_current_user),

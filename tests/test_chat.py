@@ -520,13 +520,14 @@ def test_outside_text_cannot_close_the_data_wrapper() -> None:
     assert wrapped.endswith("</tool_data>")
 
 
-@pytest.mark.parametrize(("kind", "said", "ok"), [
-    ("water", "I drank 2L today", True), ("water", "how much is left", False),
-    ("exercise", "went for a 30 minute run", True), ("sleep", "slept 7 hours", True),
+@pytest.mark.parametrize(("kind", "amount", "said", "ok"), [
+    ("water", 2, "I drank 2L today", True), ("water", 2, "how much is left", False),
+    ("exercise", 30, "went for a 30 minute run", True), ("sleep", 7, "slept 7 hours", True),
 ])
-def test_health_change_must_be_in_the_users_words(kind: str, said: str, ok: bool) -> None:
+def test_health_change_must_be_in_the_users_words(kind: str, amount: float, said: str,
+                                                   ok: bool) -> None:
     from app.assistant.tools import LogHealthArgs, _health_said  # noqa: PLC0415
-    assert _health_said(LogHealthArgs(kind=kind, amount=1), said) is ok
+    assert _health_said(LogHealthArgs(kind=kind, amount=amount), said) is ok
 
 
 async def test_only_listed_changes_run_from_chat(client: AsyncClient, model: FakeModel,
