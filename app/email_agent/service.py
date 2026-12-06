@@ -14,7 +14,7 @@ import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AutonomyLevel, ProposedAction
@@ -104,7 +104,15 @@ async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
                 category=categorize(meta.from_addr, meta.subject, meta.snippet, meta.label_ids),
                 is_unread="UNREAD" in meta.label_ids,
             )
-            db.add(row)
+            try:
+                # Each in a savepoint: one message the database refuses is skipped, instead
+                # of failing the sync at the same message every time (a frozen mailbox).
+                async with db.begin_nested():
+                    db.add(row)
+                    await db.flush()
+            except DBAPIError as exc:
+                log.warning("gmail_message_skipped", error=type(exc).__name__)
+                continue
             inserted += 1
             if row.category == "needs_reply" and not full:
                 new_needing_reply.append(row)

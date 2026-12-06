@@ -38,6 +38,9 @@ async def notify(
     `link` is where tapping it goes: an app path or an https URL (default: the agent's page)."""
     if link and not (link.startswith("/") or link.startswith("https://")):
         link = None  # only app paths and secure web links
+    # Fit the columns: a long task or email subject must not make the insert fail (that
+    # rolled back whole batches, and the same item failed again on every tick).
+    title, body = _fit(title, TITLE_MAX), _fit(body, BODY_MAX)
     prefs = await get_preferences(db, user_id)
     enabled = {"push": prefs.push_enabled, "email": prefs.email_enabled,
                "whatsapp": prefs.whatsapp_enabled}
@@ -61,6 +64,14 @@ async def notify(
     db.add(n)
     await db.flush()
     return n
+
+
+TITLE_MAX = 300
+BODY_MAX = 2000
+
+
+def _fit(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 async def notify_for_reminder(db: AsyncSession, reminder: Reminder, now: datetime) -> Notification:

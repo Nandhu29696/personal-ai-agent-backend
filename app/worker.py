@@ -50,12 +50,24 @@ async def fire_due_reminders(db: AsyncSession, now: datetime) -> int:
         .limit(BATCH)
         .with_for_update(skip_locked=True)
     )).all()
-    for reminder in reminders:
-        await notify_for_reminder(db, reminder, now)
-        reminder.status = "sent"
-        reminder.sent_at = now
+    ids = [r.id for r in reminders]  # plain ids: a savepoint rollback expires loaded rows
+    sent = 0
+    for reminder_id in ids:
+        reminder = await db.get_one(Reminder, reminder_id)
+        try:
+            # Each in its own savepoint: one that can't be sent is marked failed on its own,
+            # instead of undoing the batch and blocking every reminder behind it.
+            async with db.begin_nested():
+                await notify_for_reminder(db, reminder, now)
+                reminder.status = "sent"
+                reminder.sent_at = now
+            sent += 1
+        except Exception as exc:  # noqa: BLE001
+            log.warning("reminder_failed", reminder_id=str(reminder_id), error=type(exc).__name__)
+            await db.execute(update(Reminder).where(Reminder.id == reminder_id)
+                             .values(status="failed"))
     await db.commit()
-    return len(reminders)
+    return sent
 
 
 # How long a claimed notification is left alone before another run may try it again.

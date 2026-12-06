@@ -293,3 +293,33 @@ def _no_digest_backoff():
     news._nothing_until.clear()
     yield
     news._nothing_until.clear()
+
+
+# ---------- reminders ----------
+
+async def test_a_long_reminder_title_is_shortened_and_others_still_fire(db_session_factory,
+                                                                         monkeypatch) -> None:
+    from app.models import Reminder
+    async with db_session_factory() as db:
+        user = await _user(db)
+        for title, minutes in (("x" * 300, 3), ("Bins", 2), ("Call Sam", 1)):
+            db.add(Reminder(owner_user_id=user.id, title=title,
+                            remind_at=NOW - timedelta(minutes=minutes)))
+        await db.commit()
+
+    real = worker.notify_for_reminder
+
+    async def picky(db, reminder, now):  # noqa: ANN001, ANN202
+        if reminder.title == "Bins":
+            raise RuntimeError("unexpected")
+        return await real(db, reminder, now)
+
+    monkeypatch.setattr(worker, "notify_for_reminder", picky)
+    async with db_session_factory() as db:
+        assert await worker.fire_due_reminders(db, NOW) == 2
+    async with db_session_factory() as db:
+        status = {r.title[:8]: r.status for r in (await db.scalars(select(Reminder))).all()}
+        titles = [n.title for n in (await db.scalars(select(Notification))).all()]
+    assert status == {"x" * 8: "sent", "Bins": "failed", "Call Sam": "sent"}
+    assert len(titles) == 2 and all(len(t) <= 300 for t in titles)
+    assert any(t.endswith("…") for t in titles)

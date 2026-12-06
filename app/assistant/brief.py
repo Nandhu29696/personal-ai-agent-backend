@@ -173,8 +173,10 @@ async def _travel(db: AsyncSession, user_id: uuid.UUID, now: datetime,
 
 
 async def _health(db: AsyncSession, user_id: uuid.UUID, now: datetime,
-                  tz: ZoneInfo) -> Section | None:
-    """Only when the user turned the agent on and chose to see it in the brief."""
+                  tz: ZoneInfo, names: bool = True) -> Section | None:
+    """Only when the user turned the agent on and chose to see it in the brief.
+    `names=False` (for the AI model): times and counts only, no medicine or appointment
+    names, as the Health page promises."""
     profile = await db.get(HealthProfile, user_id)
     if profile is None or not profile.enabled or not profile.include_in_brief:
         return None
@@ -187,8 +189,9 @@ async def _health(db: AsyncSession, user_id: uuid.UUID, now: datetime,
                MedicationDose.scheduled_at < end)
         .order_by(MedicationDose.scheduled_at))).all()
     if doses:
-        shown = ", ".join(f"{unseal(name, user_id) or 'medicine'} {_hhmm(at, tz)}"
-                          for at, name in doses[:4])
+        shown = ", ".join(
+            (f"{unseal(name, user_id) or 'medicine'} {_hhmm(at, tz)}" if names else _hhmm(at, tz))
+            for at, name in doses[:4])
         lines.append(f"{len(doses)} dose{'s' if len(doses) != 1 else ''} today: {shown}")
     t = await health_service.totals(db, user_id, start, end)
     if t.sleep_min is not None:
@@ -200,7 +203,7 @@ async def _health(db: AsyncSession, user_id: uuid.UUID, now: datetime,
                                   Appointment.starts_at <= now + timedelta(days=2))
         .order_by(Appointment.starts_at).limit(1))
     if appt:
-        title = unseal(appt.title_enc, user_id) or "Appointment"
+        title = (unseal(appt.title_enc, user_id) if names else None) or "Appointment"
         lines.append(f"{title} {appt.starts_at.astimezone(tz):%a %H:%M}")
     if not lines:
         return None
@@ -220,9 +223,10 @@ async def _approvals(db: AsyncSession, user_id: uuid.UUID, now: datetime) -> Sec
 
 
 async def build(db: AsyncSession, user_id: uuid.UUID, now: datetime,
-                include_health: bool = True) -> Brief:
-    """Today's brief. `include_health=False` when it's for the AI model and the user hasn't
-    turned on AI tips for Health: medicines and appointments then never reach the model."""
+                include_health: bool = True, for_model: bool = False) -> Brief:
+    """Today's brief. For the AI model (`for_model`), health shows only if the user turned
+    on AI tips for Health (`include_health`), and then only times and counts: medicine and
+    appointment names never reach the model."""
     profile = await db.get(Profile, user_id)
     tz = zone(profile.timezone if profile else None)
     settings = await get_settings_row(db, user_id)
@@ -246,7 +250,8 @@ async def build(db: AsyncSession, user_id: uuid.UUID, now: datetime,
         if section:
             sections.append(section)
     try:
-        health = await _health(db, user_id, now, tz) if include_health else None
+        health = (await _health(db, user_id, now, tz, names=not for_model)
+                  if include_health else None)
     except Exception:  # noqa: BLE001 - same rule as the other sections
         log.warning("brief_section_failed", section="health")
         health = None

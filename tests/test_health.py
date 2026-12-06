@@ -176,3 +176,18 @@ async def test_brief_has_health_section(client: AsyncClient, db_session_factory)
         result = await brief.build(db, user.id, now)
     section = next(s for s in result.sections if s.key == "health")
     assert section.lines[0].startswith("1 dose today: Vitamin D 09:00")
+
+
+async def test_the_models_copy_of_the_brief_has_no_medicine_names(client: AsyncClient,
+                                                                  db_session_factory) -> None:
+    from app.assistant import brief
+
+    await _schedule(client, db_session_factory)
+    async with db_session_factory() as db:
+        user = await db.scalar(select(User).where(User.email == EMAIL))
+        now = datetime(2026, 3, 2, 7, 0, tzinfo=UTC)
+        await health.health_due(db, now)
+        for_model = await brief.build(db, user.id, now, for_model=True)
+    section = next(s for s in for_model.sections if s.key == "health")
+    assert section.lines[0] == "1 dose today: 09:00"
+    assert "Vitamin" not in " ".join(section.lines)

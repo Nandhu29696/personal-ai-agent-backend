@@ -96,17 +96,27 @@ class TasksArgs(BaseModel):
     limit: int = Field(10, ge=1, le=25)
 
 
+# Tasks whose titles the user (or the chat, from their words) wrote. Anything else may carry
+# someone else's words: calendar invites, email action items, trip plans.
+OWN_SOURCES = frozenset({"user", "assistant", "health"})
+
+
+def _own_words(t: Task) -> bool:
+    return t.external_source is None and t.source_agent in OWN_SOURCES
+
+
 async def get_tasks(ctx: ToolContext, a: TasksArgs) -> ToolResult:
     tasks = await task_service.list_tasks(ctx.db, ctx.user_id, a.view)
     counts = await task_service.summary(ctx.db, ctx.user_id)
+    shown = tasks[:a.limit]
     items = [{"id": str(t.id), "title": t.title, "due": _when(t.due_at, ctx.tz),
               "priority": t.priority, "status": t.status,
-              "from_calendar": t.external_source == "google_calendar"} for t in tasks[:a.limit]]
+              "from_calendar": t.external_source == "google_calendar"} for t in shown]
     return ToolResult(
         {"view": a.view, "total": len(tasks), "tasks": items, "counts": counts},
         {"kind": "tasks", "view": a.view, "items": items[:8], "total": len(tasks)},
-        # Calendar copies carry titles other people wrote (anyone can send an invite).
-        untrusted=any(i["from_calendar"] for i in items))
+        # Calendar copies and tasks from email or trip plans carry other people's words.
+        untrusted=not all(_own_words(t) for t in shown))
 
 
 class AgendaArgs(BaseModel):
@@ -135,8 +145,10 @@ async def get_agenda(ctx: ToolContext, a: AgendaArgs) -> ToolResult:
         "events": [{"title": e.title, "start": e.start, "end": e.end, "all_day": e.all_day,
                     "location": e.location} for e in events[:20]],
     }
-    # Event titles and places come from invites other people can send.
-    return ToolResult(data, {"kind": "agenda", **data}, untrusted=bool(events))
+    # Event titles and places come from invites other people can send; so do calendar
+    # copies (shown when Google can't be reached) and tasks made from email.
+    return ToolResult(data, {"kind": "agenda", **data},
+                      untrusted=bool(events) or not all(_own_words(t) for t in tasks))
 
 
 class RemindersArgs(BaseModel):
@@ -146,7 +158,9 @@ class RemindersArgs(BaseModel):
 async def get_reminders(ctx: ToolContext, a: RemindersArgs) -> ToolResult:
     rows = await task_service.upcoming_reminders(ctx.db, ctx.user_id, a.limit)
     items = [{"title": r.title, "when": _when(r.remind_at, ctx.tz)} for r in rows]
-    return ToolResult({"reminders": items}, {"kind": "reminders", "items": items})
+    # A reminder's title is its task's, which may have come from an invite or an email.
+    return ToolResult({"reminders": items}, {"kind": "reminders", "items": items},
+                      untrusted=bool(items))
 
 
 # --- Weather ----------------------------------------------------------------------------------
@@ -278,7 +292,8 @@ async def get_health_today(ctx: ToolContext, _a: NoArgs) -> ToolResult:
 async def get_brief(ctx: ToolContext, _a: NoArgs) -> ToolResult:
     # Health is in the brief the user sees, but reaches the model only with AI tips on.
     b = (await brief_service.build(ctx.db, ctx.user_id, ctx.now,
-                                   include_health=await _health_ai_allowed(ctx))).as_dict()
+                                   include_health=await _health_ai_allowed(ctx),
+                                   for_model=True)).as_dict()
     # It quotes email senders, subjects and news headlines: other people's words.
     return ToolResult(b, {"kind": "brief", "headline": b["headline"]}, untrusted=True)
 
@@ -289,7 +304,9 @@ async def get_pending_approvals(ctx: ToolContext, _a: NoArgs) -> ToolResult:
                                Approval.status == "proposed", Approval.expires_at > ctx.now)
         .order_by(Approval.created_at.desc()).limit(10))).all()
     items = [{"id": str(r.id), "summary": r.summary, "agent": r.agent} for r in rows]
-    return ToolResult({"waiting_for_approval": items}, {"kind": "approvals", "items": items})
+    # Summaries quote what other agents read: action items from email, trip plans, invites.
+    return ToolResult({"waiting_for_approval": items}, {"kind": "approvals", "items": items},
+                      untrusted=bool(items))
 
 
 # --- Changing things (POLICY "act" level: done when the user asks in the chat) ---------------

@@ -30,6 +30,8 @@ def _check(res: httpx.Response) -> dict:
             raise google.GoogleError(
                 "Gmail API is disabled in Google Cloud. Enable the Gmail API, then check again."
             )
+        if google.rate_limited(res):
+            raise google.GoogleError("Gmail is busy (rate limit). Try again later.")
         raise google.GoogleError("Gmail permission missing", reauth=True)
     if res.status_code >= 400:
         raise google.GoogleError(f"Gmail request failed ({res.status_code})")
@@ -91,8 +93,8 @@ async def get_metadata(token: str, message_id: str) -> Meta | None:
     return Meta(
         gmail_id=data["id"],
         thread_id=data["threadId"],
-        from_name=name or None,
-        from_addr=addr or None,
+        from_name=name[:200] or None,  # spam can have very long names; fit the columns
+        from_addr=addr[:320] or None,
         subject=h.get("subject", "")[:500],
         snippet=unescape(data.get("snippet", ""))[:500],
         received_at=datetime.fromtimestamp(int(data.get("internalDate", 0)) / 1000, tz=UTC),

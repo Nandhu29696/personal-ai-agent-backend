@@ -437,3 +437,30 @@ def test_the_check_interval_must_be_sensible() -> None:
     for bad in (0, 2000):
         with pytest.raises(ValidationError):
             Settings(gmail_sync_interval_minutes=bad)
+
+
+async def test_a_very_long_sender_name_doesnt_freeze_the_mailbox(
+    client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
+) -> None:
+    h = await _login(client)
+    await _connect_and_sync(client, h, db_session_factory)
+    spammer = "W" * 260 + " <win@prize.example>"
+    fake_gmail.messages["m5"] = _meta("m5", "t5", spammer, "You won", "Claim now", days_ago=0)
+    fake_gmail.messages["m6"] = _meta("m6", "t6", "Priya <priya@work.example>", "Budget",
+                                      "Could you review the budget sheet?", days_ago=0)
+    fake_gmail.new_ids = ["m5", "m6"]
+    res = await client.post("/api/v1/email/sync", headers=h)
+    assert res.status_code == 200 and res.json()["new_messages"] == 2
+    async with db_session_factory() as db:
+        assert (await db.scalar(select(EmailSyncState))).history_id == "200"
+
+
+@pytest.mark.parametrize(("reason", "reconnect"), [
+    ("rateLimitExceeded", False), ("userRateLimitExceeded", False),
+    ("dailyLimitExceeded", False), ("insufficientPermissions", True),
+])
+def test_only_a_real_permission_403_asks_to_reconnect(reason: str, reconnect: bool) -> None:
+    res = httpx.Response(403, json={"error": {"code": 403, "errors": [{"reason": reason}]}})
+    with pytest.raises(google.GoogleError) as caught:
+        gmail._check(res)
+    assert caught.value.reauth is reconnect

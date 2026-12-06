@@ -64,23 +64,39 @@ async def account_email(access_token: str) -> str:
     return email.strip().lower()
 
 
-def api_disabled(res: httpx.Response) -> bool:
+def _reasons(res: httpx.Response) -> set[str]:
+    """The machine-readable reasons in a Google error body (old and new formats)."""
     try:
         error = res.json().get("error", {})
-    except ValueError:
-        return False
+    except (ValueError, AttributeError):
+        return set()
     if not isinstance(error, dict):
-        return False
+        return set()
+    found = set()
     for key in ("errors", "details"):
         entries = error.get(key, [])
-        if isinstance(entries, list) and any(
-            isinstance(item, dict) and item.get("reason") in {
-                "accessNotConfigured", "SERVICE_DISABLED",
-            }
-            for item in entries
-        ):
-            return True
-    return False
+        if isinstance(entries, list):
+            found |= {str(item["reason"]) for item in entries
+                      if isinstance(item, dict) and item.get("reason")}
+    if error.get("status") == "RESOURCE_EXHAUSTED":
+        found.add("RESOURCE_EXHAUSTED")
+    return found
+
+
+def api_disabled(res: httpx.Response) -> bool:
+    return bool(_reasons(res) & {"accessNotConfigured", "SERVICE_DISABLED"})
+
+
+RATE_LIMIT_REASONS = {
+    "rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded",
+    "RATE_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED",
+}
+
+
+def rate_limited(res: httpx.Response) -> bool:
+    """A 403 that means "too many requests for now", not "permission withdrawn": the user
+    mustn't be asked to reconnect because the project hit its quota."""
+    return bool(_reasons(res) & RATE_LIMIT_REASONS)
 
 
 def new_pkce() -> tuple[str, str]:
@@ -227,6 +243,8 @@ async def list_events(
                 if api_disabled(res):
                     raise GoogleError("Google Calendar API is disabled in Google Cloud. "
                                       "Enable the Google Calendar API.")
+                if rate_limited(res):
+                    raise GoogleError("Google Calendar is busy (rate limit). Try again later.")
                 raise GoogleError("Calendar permission missing", reauth=True)
             if res.status_code != 200:
                 raise GoogleError(f"Calendar request failed ({res.status_code})")
