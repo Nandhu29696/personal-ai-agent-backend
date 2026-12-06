@@ -13,11 +13,12 @@ is saved until they do.
 import datetime as dt
 import re
 import uuid
+from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import select
+from sqlalchemy import Row, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import log
@@ -405,14 +406,33 @@ async def _run_health(db: AsyncSession, rule: StandingRule, local: datetime,
 WEATHER_RETRY = timedelta(minutes=10)
 
 
+RULE_PAGE = 200  # rules locked and run per commit
+
+
 async def rules_due(db: AsyncSession, now: datetime) -> int:
     """Worker job: run every enabled rule that's due. Each rule in its own savepoint, so one
-    rule's error (of any kind) is undone on its own and the others still run."""
-    rows = (await db.execute(
-        select(StandingRule, Profile.timezone)
-        .outerjoin(Profile, Profile.user_id == StandingRule.owner_user_id)
-        .where(StandingRule.enabled.is_(True))
-        .with_for_update(of=StandingRule, skip_locked=True))).all()
+    rule's error (of any kind) is undone on its own and the others still run. A page at a
+    time, committed as it goes: locks are held for one page, not every rule at once."""
+    fired = 0
+    after: uuid.UUID | None = None
+    while True:
+        page = (select(StandingRule, Profile.timezone)
+                .outerjoin(Profile, Profile.user_id == StandingRule.owner_user_id)
+                .where(StandingRule.enabled.is_(True)))
+        if after is not None:
+            page = page.where(StandingRule.id > after)
+        rows = (await db.execute(page.order_by(StandingRule.id).limit(RULE_PAGE)
+                                 .with_for_update(of=StandingRule, skip_locked=True))).all()
+        if not rows:
+            break
+        after = rows[-1][0].id
+        fired += await _run_page(db, rows, now)
+        await db.commit()
+    return fired
+
+
+async def _run_page(db: AsyncSession, rows: Sequence[Row[tuple[StandingRule, str | None]]],
+                    now: datetime) -> int:
     fired = 0
     for rule, tz_name in rows:
         local = now.astimezone(zone(tz_name))
@@ -433,7 +453,6 @@ async def rules_due(db: AsyncSession, now: datetime) -> int:
             await _note_weather_retry(db, rule_id, now)
         except Exception as exc:  # noqa: BLE001 - one bad rule mustn't stop everyone's
             log.warning("rule_failed", rule_id=rule_id, kind=kind, error=type(exc).__name__)
-    await db.commit()
     return fired
 
 

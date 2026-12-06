@@ -210,3 +210,30 @@ async def test_changing_time_zone_moves_doses_instead_of_doubling_them(
             MedicationDose.scheduled_at > utcnow()))).all()
     ny = ZoneInfo("America/New_York")
     assert times and {t.astimezone(ny).strftime("%H:%M") for t in times} == {"09:00"}
+
+
+async def test_a_database_error_in_one_schedule_doesnt_stop_the_others(
+        client: AsyncClient, db_session_factory, monkeypatch) -> None:
+    from sqlalchemy import delete, text  # noqa: PLC0415
+    h, _first = await _schedule(client, db_session_factory)
+    await client.post("/api/v1/health/medications", headers=h, json={
+        "name": "Iron", "dose": "1 tablet", "times": ["09:00"], "start_date": "2026-01-01"})
+    async with db_session_factory() as db:
+        await db.execute(delete(MedicationDose))
+        # Both existed long before the planned day, so either can be the one that's planned.
+        await db.execute(update(Medication).values(created_at=datetime(2025, 12, 1, tzinfo=UTC)))
+        await db.commit()
+    real, calls = health.ensure_doses, []
+
+    async def flaky(db, med, tz, now):  # noqa: ANN001, ANN202
+        calls.append(med.id)
+        if len(calls) == 1:
+            await db.execute(text("SELECT 1/0"))  # breaks the transaction it runs in
+        return await real(db, med, tz, now)
+
+    monkeypatch.setattr(health, "ensure_doses", flaky)
+    async with db_session_factory() as db:
+        await health.health_due(db, datetime(2026, 3, 2, 8, tzinfo=UTC))
+    async with db_session_factory() as db:
+        planned = set((await db.scalars(select(MedicationDose.medication_id))).all())
+    assert len(calls) == 2 and planned == {calls[1]}

@@ -369,3 +369,27 @@ async def test_travel_agent_through_supervisor(client: AsyncClient, meteo: FakeM
     result = res.json()["results"][0]
     assert result["status"] == "ok"
     assert result["summary"] == "Lisbon in 10 days · stay not booked · transport not booked"
+
+
+async def test_every_trip_is_checked_even_after_a_database_error(
+        client: AsyncClient, meteo: FakeMeteo, db_session_factory, monkeypatch) -> None:
+    from sqlalchemy import text  # noqa: PLC0415
+
+    from app.travel import service  # noqa: PLC0415
+    h = await _login(client)
+    for city in ("Lisbon", "Porto", "Faro", "Braga"):
+        await _trip(client, h, in_days=5, destination=f"{city}, Portugal")
+    real = service.check_trip
+    calls = []
+
+    async def flaky(db, trip, now):  # noqa: ANN001, ANN202
+        calls.append(trip.id)
+        if len(calls) == 2:
+            await db.execute(text("SELECT 1/0"))  # breaks the transaction it runs in
+        return await real(db, trip, now)
+
+    monkeypatch.setattr(service, "TRIP_PAGE", 3)  # more trips than one page
+    monkeypatch.setattr(service, "check_trip", flaky)
+    assert await _run_check(db_session_factory, datetime.now(UTC)) == 3
+    assert len(calls) == 4
+    assert len(await _notifications(db_session_factory)) == 3

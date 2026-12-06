@@ -106,6 +106,7 @@ In Expo, press "a" to open an Android emulator, or scan the QR code with
 Expo Go on a phone. To run the web app instead, stop Expo with Ctrl+C and run:
 
   npx expo start --web
+  npx expo start --web --clear
 
 For Android emulator access, use the emulator URL above. For a USB-connected
 Android phone, with USB debugging enabled and the device connected, run:
@@ -122,6 +123,9 @@ and push notifications require an Android development build.
 ---------------------
 - Make sure the API, worker, and Expo terminals are still running.
 - Open the app and use Dev sign-in, or create an account with email/password.
+- "Continue with Google" on the website (http://localhost:8081) needs, once, in
+  Google Cloud Console > APIs & Services > Credentials > your Web OAuth client >
+  Authorized JavaScript origins: http://localhost and http://localhost:8081.
 - Visit http://localhost:8010/docs to verify the API is reachable.
 - Visit http://localhost:8025 to see emails captured by Mailpit.
 - To test a reminder, create a task, choose "In 1 min (test)" from its bell,

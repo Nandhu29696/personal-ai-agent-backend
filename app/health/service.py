@@ -144,12 +144,16 @@ async def _plan(db: AsyncSession, now: datetime) -> None:
             break
         after = meds[-1].id
         for med in meds:
+            med_id = med.id  # a rolled-back savepoint expires the row
             if med.owner_user_id not in zones:
                 zones[med.owner_user_id] = await user_zone(db, med.owner_user_id)
             try:
-                await ensure_doses(db, med, zones[med.owner_user_id], now)
+                # A savepoint each: a database error in one schedule would otherwise leave
+                # the session unusable, and every later medicine (and the commit) would fail.
+                async with db.begin_nested():
+                    await ensure_doses(db, med, zones[med.owner_user_id], now)
             except Exception:  # noqa: BLE001 - one bad schedule mustn't stop the others
-                log.exception("health_plan_failed", medication_id=str(med.id))
+                log.exception("health_plan_failed", medication_id=str(med_id))
 
 
 async def _dose_reminders(db: AsyncSession, now: datetime) -> int:

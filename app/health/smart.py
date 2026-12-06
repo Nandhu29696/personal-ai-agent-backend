@@ -595,7 +595,8 @@ async def weekly_reports(db: AsyncSession, now: datetime) -> int:
             continue
         profile.last_report_week = key
         try:
-            data = await report(db, profile, now)
+            async with db.begin_nested():  # a database error mustn't spoil the others' run
+                data = await report(db, profile, now)
         except Exception:  # noqa: BLE001 - one user's data mustn't stop the rest
             log.exception("health_report_failed")
             continue

@@ -87,6 +87,7 @@ curl https://api.example.com/health/db        # {"status":"ok"}
 
 - **App:** in personal-ai-agent-mobile's `eas.json`, set `EXPO_PUBLIC_API_BASE_URL` to `https://api.example.com` for the `preview` and `production` profiles. Then build: `npx eas-cli@latest build --profile preview --platform android` gives an APK you can install on any phone.
 - **Google Cloud:** on the Web OAuth client, add the redirect URI `https://api.example.com/api/v1/integrations/google/callback`. `init-env.sh` already set the same value as `GOOGLE_INTEGRATION_REDIRECT_URI`.
+- **Google sign-in on the website:** on the same Web OAuth client, add your site (for example `https://example.com`) under **Authorized JavaScript origins**. Without it, Google's "Continue with Google" button shows an error. The website uses the same client ID as the apps (`EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` = `GOOGLE_WEB_CLIENT_ID`).
 
 ## 8. Publish the website
 

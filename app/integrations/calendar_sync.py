@@ -37,6 +37,12 @@ def _times(ev: google.CalendarEvent, tz: ZoneInfo) -> tuple[datetime, datetime |
     return datetime.fromisoformat(ev.start), datetime.fromisoformat(ev.end) if ev.end else None
 
 
+def _starts(ev: google.CalendarEvent, tz: ZoneInfo) -> datetime:
+    if ev.all_day:
+        return datetime.combine(date.fromisoformat(ev.start[:10]), time(0), tz)
+    return datetime.fromisoformat(ev.start)
+
+
 async def sync_user(db: AsyncSession, user_id: uuid.UUID, now: datetime | None = None
                     ) -> tuple[CalendarStatus, int]:
     """Copy one user's events into tasks. Returns the calendar status and tasks changed."""
@@ -92,7 +98,9 @@ async def sync_user(db: AsyncSession, user_id: uuid.UUID, now: datetime | None =
     truncated = getattr(events, "truncated", False)
     last = end
     if truncated:
-        dated = [_times(ev, tz)[0] for ev in events if ev.start]
+        # Google lists by start, and an all-day event starts at midnight: its due time (23:59)
+        # would wrongly cover that day's later meetings that weren't fetched.
+        dated = [_starts(ev, tz) for ev in events if ev.start]
         last = max(dated) if dated else start
         log.warning("calendar_list_truncated", events=len(events))
 

@@ -135,6 +135,41 @@ async def test_sync_keeps_tasks_past_a_cut_off_list(db_session_factory, monkeypa
     assert titles == {"kept", "past-cutoff"}
 
 
+async def test_a_cut_off_list_ending_in_an_all_day_event_keeps_that_days_meetings(
+        db_session_factory, monkeypatch) -> None:
+    day = (NOW + timedelta(days=3)).date()
+    afternoon = datetime.combine(day, time(15, 0), tzinfo=UTC)
+    async with db_session_factory() as db:
+        user = await _user(db)
+        db.add(Task(owner_user_id=user.id, title="Review", due_at=afternoon, priority="normal",
+                    status="open", source_agent="calendar",
+                    external_source=calendar_sync.SOURCE, external_id="afternoon"))
+        await db.commit()
+        user_id = user.id
+
+    # Google lists by start: the all-day event (midnight) came last, the 15:00 meeting
+    # after it wasn't fetched.
+    sent = google.EventList([google.CalendarEvent(
+        id="holiday", title="Holiday", start=day.isoformat(), end=None, all_day=True,
+        location=None)])
+    sent.truncated = True
+    conn = SimpleNamespace(sync_to_tasks=True, synced_at=None, sync_retry_at=None)
+
+    async def fake_connection(db, uid, service):  # noqa: ANN001, ANN202
+        return conn
+
+    async def fake_events(db, uid, start, end):  # noqa: ANN001, ANN202
+        return "connected", sent
+
+    monkeypatch.setattr(calendar_sync, "get_connection", fake_connection)
+    monkeypatch.setattr(calendar_sync, "todays_events", fake_events)
+    async with db_session_factory() as db:
+        await calendar_sync.sync_user(db, user_id, NOW)
+    async with db_session_factory() as db:
+        kept = set((await db.scalars(select(Task.external_id))).all())
+    assert kept == {"holiday", "afternoon"}
+
+
 # ---------- morning brief ----------
 
 async def test_a_brief_that_fails_part_way_is_tried_again(db_session_factory,
@@ -189,6 +224,25 @@ async def test_one_broken_rule_doesnt_stop_the_others(db_session_factory, monkey
         assert n.title == "Plan the weekend"
         broken = await db.scalar(select(StandingRule).where(StandingRule.label == "Broken"))
         assert broken.last_fired_key is None  # undone, so it can fire on a later tick
+
+
+async def test_rules_run_a_page_at_a_time_and_none_is_left_out(db_session_factory,
+                                                                monkeypatch) -> None:
+    at = datetime.combine(NOW.date(), time(17, 5), tzinfo=UTC)
+    async with db_session_factory() as db:
+        user = await _user(db)
+        for message in ("One", "Two", "Three"):
+            db.add(StandingRule(owner_user_id=user.id, kind="reminder", label=message,
+                                enabled=True, state={}, params=rules.validate("reminder", {
+                                    "days": [at.weekday()], "time": "17:00",
+                                    "message": message})))
+        await db.commit()
+    monkeypatch.setattr(rules, "RULE_PAGE", 2)
+    async with db_session_factory() as db:
+        assert await rules.rules_due(db, at) == 3
+    async with db_session_factory() as db:
+        assert {n.title for n in (await db.scalars(select(Notification))).all()} == {
+            "One", "Two", "Three"}
 
 
 async def test_a_failed_forecast_is_checked_again(db_session_factory, monkeypatch) -> None:

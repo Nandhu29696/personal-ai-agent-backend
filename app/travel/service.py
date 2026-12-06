@@ -25,6 +25,7 @@ from app.travel import budget, planner
 from app.weather.rules import describe
 
 JOB = "travel_check"
+TRIP_PAGE = 200  # trips locked and checked per commit
 SEVERE_CODES = {65, 67, 75, 82, 86, 95, 96, 99}
 MAX_ITINERARY_DAYS = 21
 
@@ -286,18 +287,28 @@ async def check_trips(db: AsyncSession, now: datetime) -> int:
         await db.rollback()
         return 0
     job.last_run_at = now
+    await db.commit()  # claimed: another worker skips this run
     today = now.date()
-    trips = (await db.scalars(
-        select(Trip).where(Trip.end_date >= today - timedelta(days=1),
-                           Trip.start_date <= today + timedelta(days=8))
-        .limit(200).with_for_update(skip_locked=True))).all()
     sent = 0
-    for trip in trips:
-        try:
-            sent += await check_trip(db, trip, now)
-        except Exception:  # noqa: BLE001 - one bad trip must not stop the others
-            log.exception("travel_check_failed", trip_id=str(trip.id))
-    await db.commit()
+    after: uuid.UUID | None = None
+    while True:  # every trip in range, a page at a time, not just the first 200
+        page = select(Trip).where(Trip.end_date >= today - timedelta(days=1),
+                                  Trip.start_date <= today + timedelta(days=8))
+        if after is not None:
+            page = page.where(Trip.id > after)
+        trips = (await db.scalars(page.order_by(Trip.id).limit(TRIP_PAGE)
+                                  .with_for_update(skip_locked=True))).all()
+        if not trips:
+            break
+        after = trips[-1].id
+        for trip in trips:
+            trip_id = trip.id  # a rolled-back savepoint expires the row
+            try:
+                async with db.begin_nested():  # one trip's database error spoils no others
+                    sent += await check_trip(db, trip, now)
+            except Exception:  # noqa: BLE001 - one bad trip must not stop the others
+                log.exception("travel_check_failed", trip_id=str(trip_id))
+        await db.commit()
     return sent
 
 

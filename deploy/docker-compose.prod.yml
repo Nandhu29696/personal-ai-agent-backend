@@ -12,6 +12,9 @@ x-app: &app
   build: { context: .., dockerfile: Dockerfile }
   image: personal-ai-agent-backend:prod
   env_file: .env.production
+  # Production unless .env.production says staging: a forgotten APP_ENV must not run the
+  # server with local settings (open docs, dev sign-in, no safety checks).
+  environment: { APP_ENV: "${APP_ENV:-production}" }
   restart: unless-stopped
   logging: *logging
   depends_on:
@@ -43,6 +46,7 @@ services:
     build: { context: .., dockerfile: Dockerfile }
     image: personal-ai-agent-backend:prod
     env_file: .env.production
+    environment: { APP_ENV: "${APP_ENV:-production}" }
     command: ["alembic", "upgrade", "head"]
     restart: "no"
     depends_on:
