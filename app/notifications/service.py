@@ -91,6 +91,19 @@ async def deliver(db: AsyncSession, n: Notification, now: datetime) -> None:
     devices = list((await db.scalars(
         select(Device).where(Device.owner_user_id == n.owner_user_id))).all())
     results = dict(n.results or {})
+    # Channels as they are now, not when the alert was made: one held overnight for quiet
+    # hours mustn't go to WhatsApp after WhatsApp was turned off (or its number removed).
+    prefs = await get_preferences(db, n.owner_user_id)
+    still = {c for c, on in (("push", prefs.push_enabled), ("email", prefs.email_enabled),
+                             ("whatsapp", prefs.whatsapp_enabled)) if on}
+    dropped = [c for c in n.channels if c not in still and not (results.get(c) or {}).get("ok")]
+    if dropped:
+        n.channels = [c for c in n.channels if c not in dropped]
+        for c in dropped:
+            results[c] = {"ok": False, "detail": "turned off before it was sent"}
+        if not n.channels:
+            n.results, n.status = results, "skipped"
+            return
     retry = False
     for name in n.channels:
         if (results.get(name) or {}).get("ok"):

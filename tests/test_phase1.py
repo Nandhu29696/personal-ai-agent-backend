@@ -233,6 +233,30 @@ async def test_quiet_hours_hold_the_reminder(
     assert fake_channels["push"].sent == []
 
 
+async def test_a_channel_turned_off_while_held_isnt_used(
+    client: AsyncClient, db_session_factory, fake_channels
+) -> None:
+    h = await _login(client)
+    now = datetime.now(UTC)
+    end = (now - timedelta(minutes=2)).time().replace(second=0, microsecond=0)
+    start = (now - timedelta(minutes=1)).time().replace(second=0, microsecond=0)
+    await client.put("/api/v1/notifications/preferences", headers=h,
+                     json={"quiet_start": start.isoformat(), "quiet_end": end.isoformat()})
+    await _approved_reminder(client, h, now - timedelta(seconds=5))
+    async with db_session_factory() as db:
+        await fire_due_reminders(db, now)
+        release = (await db.scalar(select(Notification))).deliver_after
+    # Overnight, the user turns email alerts off.
+    await client.put("/api/v1/notifications/preferences", headers=h, json={"email_enabled": False})
+    async with db_session_factory() as db:
+        await deliver_due_notifications(db, release + timedelta(minutes=1))
+        n = await db.scalar(select(Notification))
+        assert n.status == "sent" and n.channels == ["push"]
+        assert n.results["email"]["detail"] == "turned off before it was sent"
+    assert fake_channels["push"].sent == ["Reminder: Pay electricity bill"]
+    assert fake_channels["email"].sent == []
+
+
 async def test_failed_channel_retries_with_backoff(
     client: AsyncClient, db_session_factory, fake_channels
 ) -> None:
