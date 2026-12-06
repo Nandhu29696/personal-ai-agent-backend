@@ -12,6 +12,7 @@
 import json
 import re
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -559,6 +560,23 @@ def week_key(local: date) -> str:
     return f"{year}-W{week_no:02d}"
 
 
+async def _enabled_profiles(db: AsyncSession) -> AsyncIterator[tuple[HealthProfile, str | None]]:
+    """Every user with Health turned on, a page at a time, so none is skipped."""
+    after = None
+    while True:
+        page = (select(HealthProfile, Profile.timezone)
+                .outerjoin(Profile, Profile.user_id == HealthProfile.user_id)
+                .where(HealthProfile.enabled.is_(True)))
+        if after is not None:
+            page = page.where(HealthProfile.user_id > after)
+        rows = (await db.execute(page.order_by(HealthProfile.user_id).limit(500))).all()
+        if not rows:
+            return
+        after = rows[-1][0].user_id
+        for profile, tz_name in rows:
+            yield profile, tz_name
+
+
 async def weekly_reports(db: AsyncSession, now: datetime) -> int:
     """Sunday from 18:00 local: one "Your health week" notification per user per week.
     The text has numbers only, never medicine names, since it can show on a lock screen."""
@@ -569,12 +587,8 @@ async def weekly_reports(db: AsyncSession, now: datetime) -> int:
     elif job.last_run_at and now - job.last_run_at < REPORT_EVERY:
         return 0
     job.last_run_at = now
-    rows = (await db.execute(
-        select(HealthProfile, Profile.timezone)
-        .outerjoin(Profile, Profile.user_id == HealthProfile.user_id)
-        .where(HealthProfile.enabled.is_(True)).limit(5000))).all()
     sent = 0
-    for profile, tz_name in rows:
+    async for profile, tz_name in _enabled_profiles(db):
         local = now.astimezone(zone(tz_name))
         key = week_key(local.date())
         if local.weekday() != 6 or local.hour < REPORT_HOUR or profile.last_report_week == key:

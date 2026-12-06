@@ -223,6 +223,70 @@ async def test_a_failed_forecast_is_checked_again(db_session_factory, monkeypatc
         assert await rules.rules_due(db, at + timedelta(seconds=15)) == 0
 
 
+# ---------- worker time limit ----------
+
+async def test_a_stuck_job_is_stopped_and_the_rest_carry_on(db_session_factory,
+                                                           monkeypatch) -> None:
+    import asyncio
+    monkeypatch.setattr(worker, "SessionLocal", db_session_factory)
+    monkeypatch.setattr(worker, "JOB_TIME_LIMIT", 0.2)
+
+    async def hangs(_db, _now) -> int:  # noqa: ANN001
+        await asyncio.sleep(30)
+        return 1
+
+    async def quick(_db, _now) -> int:  # noqa: ANN001
+        return 3
+
+    assert await asyncio.wait_for(worker._job("test_hangs", hangs), 5) == 0
+    assert await worker._job("test_quick", quick) == 3
+
+
+# ---------- health ----------
+
+async def test_appointments_waiting_for_their_hour_dont_crowd_out_due_ones(
+        db_session_factory, monkeypatch) -> None:
+    from app.health import service as health
+    from app.health.secure import seal
+    from app.models import Appointment
+    monkeypatch.setattr(health, "BATCH", 2)
+    async with db_session_factory() as db:
+        user = await _user(db)
+        # Evening notes already sent; their hour isn't near yet: nothing to do this tick.
+        for i in range(3):
+            db.add(Appointment(owner_user_id=user.id, title_enc=seal(f"Later {i}", user.id),
+                               starts_at=NOW + timedelta(hours=5 + i), day_before_sent=True))
+        db.add(Appointment(owner_user_id=user.id, title_enc=seal("Dentist", user.id),
+                           starts_at=NOW + timedelta(minutes=40), day_before_sent=True))
+        await db.commit()
+    async with db_session_factory() as db:
+        assert await health._appointment_reminders(db, NOW) == 1
+        await db.commit()
+    async with db_session_factory() as db:
+        [n] = (await db.scalars(select(Notification))).all()
+    assert n.title == "In 1 hour: Dentist"
+
+
+async def test_every_medicine_is_planned_past_one_page(db_session_factory,
+                                                       monkeypatch) -> None:
+    from app.health import service as health
+    from app.health.secure import seal
+    from app.models import Medication, MedicationDose
+    monkeypatch.setattr(health, "PLAN_PAGE", 2)
+    async with db_session_factory() as db:
+        user = await _user(db)
+        for i in range(5):
+            db.add(Medication(owner_user_id=user.id, name_enc=seal(f"Med {i}", user.id),
+                              times=["20:00"], start_date=NOW.date()))
+        await db.commit()
+    async with db_session_factory() as db:
+        await health._plan(db, NOW)
+        await db.commit()
+    async with db_session_factory() as db:
+        planned = set((await db.scalars(select(MedicationDose.medication_id))).all())
+    assert len(planned) == 5
+
+
 @pytest.fixture(autouse=True)
 def _no_digest_backoff():
     from app.news import service as news

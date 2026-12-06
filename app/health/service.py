@@ -11,7 +11,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +34,7 @@ FOLLOW_UP_AFTER = timedelta(hours=1)
 MISSED_AFTER = timedelta(hours=12)
 PLAN_EVERY = timedelta(minutes=15)
 PLAN_JOB = "health_plan"
+PLAN_PAGE = 500
 BATCH = 200
 
 
@@ -121,16 +122,23 @@ async def _plan(db: AsyncSession, now: datetime) -> None:
     elif job.last_run_at and now - job.last_run_at < PLAN_EVERY:
         return
     job.last_run_at = now
-    meds = (await db.scalars(select(Medication).where(Medication.active.is_(True))
-                             .limit(5000))).all()
     zones: dict[uuid.UUID, ZoneInfo] = {}
-    for med in meds:
-        if med.owner_user_id not in zones:
-            zones[med.owner_user_id] = await user_zone(db, med.owner_user_id)
-        try:
-            await ensure_doses(db, med, zones[med.owner_user_id], now)
-        except Exception:  # noqa: BLE001 - one bad schedule mustn't stop the others
-            log.exception("health_plan_failed", medication_id=str(med.id))
+    after: uuid.UUID | None = None
+    while True:  # every active medicine, a page at a time: none is left unplanned
+        page = select(Medication).where(Medication.active.is_(True))
+        if after is not None:
+            page = page.where(Medication.id > after)
+        meds = (await db.scalars(page.order_by(Medication.id).limit(PLAN_PAGE))).all()
+        if not meds:
+            break
+        after = meds[-1].id
+        for med in meds:
+            if med.owner_user_id not in zones:
+                zones[med.owner_user_id] = await user_zone(db, med.owner_user_id)
+            try:
+                await ensure_doses(db, med, zones[med.owner_user_id], now)
+            except Exception:  # noqa: BLE001 - one bad schedule mustn't stop the others
+                log.exception("health_plan_failed", medication_id=str(med.id))
 
 
 async def _dose_reminders(db: AsyncSession, now: datetime) -> int:
@@ -191,7 +199,12 @@ async def _appointment_reminders(db: AsyncSession, now: datetime) -> int:
         select(Appointment)
         .where(Appointment.status == "upcoming", Appointment.starts_at > now,
                Appointment.starts_at <= now + timedelta(hours=30),
-               Appointment.hour_before_sent.is_(False))
+               Appointment.hour_before_sent.is_(False),
+               # Leave out ones with nothing to send yet (evening note sent, hour not near):
+               # they'd fill the batch every tick and crowd out the ones that are due.
+               or_(Appointment.day_before_sent.is_(False),
+                   Appointment.starts_at <= now + timedelta(hours=1)))
+        .order_by(Appointment.starts_at)
         .limit(BATCH).with_for_update(skip_locked=True))).all()
     for appt in rows:
         tz = await user_zone(db, appt.owner_user_id)

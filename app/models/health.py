@@ -145,6 +145,7 @@ class Appointment(Base):
     hour before."""
 
     __tablename__ = "appointments"
+    __table_args__ = (Index("ix_appointments_status_starts_at", "status", "starts_at"),)
 
     id: Mapped[uuid.UUID] = _uuid_pk()
     owner_user_id: Mapped[uuid.UUID] = _owner()

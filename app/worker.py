@@ -93,6 +93,9 @@ async def deliver_due_notifications(db: AsyncSession, now: datetime) -> int:
     return len(ids)
 
 
+JOB_TIME_LIMIT = 120  # seconds
+
+
 async def _job(name: str, fn: Callable[[AsyncSession, datetime], Awaitable[int]]) -> int:
     """Run one job in its own session; a failure is logged and doesn't stop the others."""
     started_at = utcnow()
@@ -105,7 +108,9 @@ async def _job(name: str, fn: Callable[[AsyncSession, datetime], Awaitable[int]]
     try:
         with usage.acting_as(usage.JOB_AGENTS.get(name, "system")):
             async with SessionLocal() as db:
-                result_count = await fn(db, started_at)
+                # A time limit: one job stuck on a slow outside service mustn't hold up
+                # reminders and delivery for everyone. Work it already committed is kept.
+                result_count = await asyncio.wait_for(fn(db, started_at), JOB_TIME_LIMIT)
                 await db.commit()
     except Exception as exc:  # noqa: BLE001
         completed_at = utcnow()

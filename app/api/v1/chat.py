@@ -21,7 +21,7 @@ from app.assistant import engine
 from app.core.config import get_settings
 from app.core.database import SessionLocal, get_db
 from app.core.ratelimit import rate_limit
-from app.models import AssistantMessage, Conversation
+from app.models import AssistantMessage, Conversation, User
 from app.models.base import utcnow
 from app.services import llm
 
@@ -64,19 +64,24 @@ async def chat(body: ChatIn, current: CurrentUser = Depends(get_current_user),
                             "The assistant needs an AI model. An admin can set one up.")
     user_id = current.user.id
     now = utcnow()
-    if await engine.messages_today(db, user_id, now) >= get_settings().assistant_daily_messages:
-        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
-                            "You've reached today's assistant limit. It resets at midnight.")
     if body.conversation_id is not None:
         conv = await db.get(Conversation, body.conversation_id)
         if conv is None or conv.owner_user_id != user_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+    # Count and store the message under a lock on the user's row: two messages sent at once
+    # can't both slip in under the daily limit. engine.start commits, which releases it.
+    await db.execute(select(User.id).where(User.id == user_id).with_for_update())
+    if await engine.messages_today(db, user_id, now) >= get_settings().assistant_daily_messages:
+        await db.rollback()
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                            "You've reached today's assistant limit. It resets at midnight.")
+    conv_id = (await engine.start(db, user_id, body.conversation_id, body.message, now)).id
 
     async def events() -> AsyncIterator[bytes]:
         # Its own session: the request's one may close before the stream ends.
         async with SessionLocal() as session:
-            conv = await engine.start(session, user_id, body.conversation_id, body.message, now)
-            yield _sse({"type": "start", "conversation_id": str(conv.id)})
+            conv = await session.get(Conversation, conv_id)
+            yield _sse({"type": "start", "conversation_id": str(conv_id)})
             async for event in engine.reply(session, user_id, conv, now):
                 yield _sse(event)
 

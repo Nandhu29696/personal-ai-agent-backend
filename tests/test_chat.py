@@ -257,6 +257,18 @@ async def test_needs_a_model_and_has_a_daily_limit(client: AsyncClient, model: F
     assert res.status_code == 503
 
 
+async def test_two_messages_at_once_cant_pass_the_daily_limit(client: AsyncClient,
+                                                              model: FakeModel,
+                                                              monkeypatch) -> None:
+    import asyncio
+    h = await _login(client)
+    monkeypatch.setattr(get_settings(), "assistant_daily_messages", 1)
+    results = await asyncio.gather(*(
+        client.post("/api/v1/assistant/chat", headers=h, json={"message": m})
+        for m in ("One", "Two")))
+    assert sorted(r.status_code for r in results) == [200, 429]
+
+
 async def test_old_conversations_are_pruned(client: AsyncClient, model: FakeModel,
                                             db_session_factory) -> None:
     h = await _login(client)
