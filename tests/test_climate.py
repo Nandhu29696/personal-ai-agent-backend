@@ -116,6 +116,23 @@ async def test_climate_watch_prefers_local_story_once_a_day(
     assert "Climate watch: Wildfires spread across southern Europe" in titles
 
 
+async def test_climate_watch_reaches_everyone_past_those_not_due_yet(
+        client: AsyncClient, meteo: FakeMeteo, db_session_factory, monkeypatch) -> None:  # noqa: F811
+    noon = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+    for email, tz in (("early@example.com", "Pacific/Honolulu"), ("a@example.com", "UTC"),
+                      ("b@example.com", "Europe/London"), ("c@example.com", "UTC")):
+        h = await _login(client, email)
+        await client.patch("/api/v1/me", headers=h, json={"timezone": tz})
+        await client.put("/api/v1/notifications/preferences", headers=h,
+                         json={"quiet_hours_enabled": False})
+        await _add_leeds(client, h)
+    await _story(db_session_factory, "Wildfires spread across southern Europe", base=noon)
+    monkeypatch.setattr(climate, "WATCH_PAGE", 1)  # every watch on a page of its own
+    async with db_session_factory() as db:
+        # 2am in Honolulu: that one waits; the three others all get theirs.
+        assert await climate.watch_due(db, noon) == 3
+
+
 async def test_climate_watch_can_be_turned_off(
         client: AsyncClient, meteo: FakeMeteo, db_session_factory) -> None:  # noqa: F811
     h = await _login(client)

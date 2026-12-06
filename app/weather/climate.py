@@ -9,9 +9,10 @@ weather place; it can be switched off on the Weather page.
 
 import re
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import Row, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +22,7 @@ from app.notifications.service import notify
 from app.services.timeutil import user_zone
 
 WINDOW = timedelta(hours=24)
+WATCH_PAGE = 200  # watches locked and handled per commit
 # Strong words name an event or a finding; weak ones only count in the climate topic.
 STRONG = re.compile(
     r"\b(heat ?waves?|wildfires?|bushfires?|forest fires?|floods?|flooding|flash floods?|"
@@ -77,7 +79,7 @@ async def watch_due(db: AsyncSession, now: datetime) -> int:
 
     Every such user gets a ClimateWatch row first, so the rows can be claimed (FOR UPDATE
     SKIP LOCKED: two workers never send the same one) and taken least-recently-sent first
-    (nobody is starved past the batch size).
+    (nobody is starved: every row is looked at, a page at a time).
     """
     missing = (await db.scalars(
         select(SavedPlace.owner_user_id).where(SavedPlace.is_primary.is_(True))
@@ -88,16 +90,31 @@ async def watch_due(db: AsyncSession, now: datetime) -> int:
                          .values([{"user_id": u, "enabled": True} for u in set(missing)])
                          .on_conflict_do_nothing())
         await db.commit()
-    rows = (await db.execute(
-        select(ClimateWatch, SavedPlace)
-        .join(SavedPlace, (SavedPlace.owner_user_id == ClimateWatch.user_id)
-              & SavedPlace.is_primary.is_(True))
-        .where(ClimateWatch.enabled.is_(True),
-               ClimateWatch.last_sent_on.is_(None)
-               | (ClimateWatch.last_sent_on < (now + timedelta(days=1)).date()))
-        .order_by(ClimateWatch.last_sent_on.asc().nulls_first())
-        .limit(200)
-        .with_for_update(of=ClimateWatch, skip_locked=True))).all()
+    sent = 0
+    after: uuid.UUID | None = None
+    # Every enabled watch, a page at a time. Taking only the first 200 (oldest sent first)
+    # let rows that weren't due yet (before 8am there) hold the front, starving the rest.
+    while True:
+        page = (select(ClimateWatch, SavedPlace)
+                .join(SavedPlace, (SavedPlace.owner_user_id == ClimateWatch.user_id)
+                      & SavedPlace.is_primary.is_(True))
+                .where(ClimateWatch.enabled.is_(True),
+                       ClimateWatch.last_sent_on.is_(None)
+                       | (ClimateWatch.last_sent_on < (now + timedelta(days=1)).date())))
+        if after is not None:
+            page = page.where(ClimateWatch.user_id > after)
+        rows = (await db.execute(page.order_by(ClimateWatch.user_id).limit(WATCH_PAGE)
+                                 .with_for_update(of=ClimateWatch, skip_locked=True))).all()
+        if not rows:
+            break
+        after = rows[-1][0].user_id
+        sent += await _send_page(db, rows, now)
+        await db.commit()
+    return sent
+
+
+async def _send_page(db: AsyncSession, rows: Sequence[Row[tuple[ClimateWatch, SavedPlace]]],
+                     now: datetime) -> int:
     sent = 0
     for watch, place in rows:
         try:
@@ -122,5 +139,4 @@ async def watch_due(db: AsyncSession, now: datetime) -> int:
                 sent += 1
         except Exception:  # noqa: BLE001 - one user must not stop the others
             log.exception("climate_watch_failed")
-    await db.commit()
     return sent

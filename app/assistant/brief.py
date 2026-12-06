@@ -294,7 +294,8 @@ async def briefs_due(db: AsyncSession, now: datetime) -> int:
                AssistantSettings.brief_time)
         .outerjoin(Profile, Profile.user_id == User.id)
         .outerjoin(AssistantSettings, AssistantSettings.user_id == User.id)
-        .where(User.status == "active"))).all()
+        # Off is decided here, not row by row in Python: no settings row means on.
+        .where(User.status == "active", AssistantSettings.brief_enabled.is_not(False)))).all()
     sent = 0
     # Plain values only, and a commit per user: one failed brief is rolled back on its own
     # (so it's tried again next tick) without touching the others.
