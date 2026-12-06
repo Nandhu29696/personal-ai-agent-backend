@@ -238,13 +238,24 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
     for attempt in range(MAX_STEPS):
         last = attempt == MAX_STEPS - 1 or time.monotonic() > deadline
         answer: llm.ChatReply | None = None
+        # A reply that starts like JSON is held back until it's complete: it may be a tool
+        # call written as text, which mustn't be shown (it's run instead, below).
+        held, holding = "", None
         try:
             async for item in llm.chat_stream(messages, [] if last else schemas,
                                               agent="assistant"):
-                if isinstance(item, str):
+                if not isinstance(item, str):
+                    answer = item
+                elif holding is False:
                     yield {"type": "text", "delta": item}
                 else:
-                    answer = item
+                    held += item
+                    start = held.lstrip()[:1]
+                    if start:
+                        holding = start in "{`"
+                        if not holding:
+                            yield {"type": "text", "delta": held}
+                            held = ""
         except llm.LLMNotConfigured:
             yield {"type": "error", "message": "The assistant needs an AI model. An admin can "
                                                "set one up (LLM_BASE_URL)."}
@@ -255,6 +266,17 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
             return
         if answer is None:  # the stream ended without a reply
             answer = llm.ChatReply("")
+        if held:
+            offered_now = set(offered) if schemas and not last else set()
+            written = (text_tool_call(answer.text, offered_now | set(offered))
+                       if not answer.tool_calls else None)
+            if written is not None and written.name in offered_now:
+                answer.tool_calls, answer.text = [written], ""
+            elif written is not None:
+                # A tool it can't use now (the last step, or small talk): don't show the JSON.
+                answer.text = ""
+            else:
+                yield {"type": "text", "delta": held}
 
         if not answer.tool_calls or last:
             text = answer.text.strip() or "Sorry, I don't have an answer for that."
@@ -293,6 +315,41 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
             messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
             yield {"type": "tool", "id": call.id, "name": call.name,
                    "status": "done" if ok else "error", "card": result.card if ok else None}
+
+
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
+_NAME = re.compile(r'"name"\s*:\s*"([A-Za-z_][\w]*)"')
+
+
+def text_tool_call(text: str, names: set[str]) -> llm.ToolCall | None:
+    """A tool call some models write as plain text instead of calling the tool, e.g.
+    {"name": "get_trips", "parameters": {}}, even when it isn't valid JSON. None if the text
+    isn't one, or names a tool that isn't on offer."""
+    body = _FENCE.sub("", text.strip())
+    if not body.startswith("{"):
+        return None
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        fn = data.get("function") if isinstance(data.get("function"), dict) else data
+        name = fn.get("name")
+        args: Any = fn.get("parameters", fn.get("arguments", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {}
+        if isinstance(args, dict) and args.get("type") == "function":  # the call, repeated
+            args = args.get("parameters", {})
+    else:  # broken JSON: the tool's name is enough for tools that need nothing
+        match = _NAME.search(body)
+        name, args = (match.group(1) if match else None), {}
+    if not isinstance(name, str) or name not in names:
+        return None
+    return llm.ToolCall(id=f"text_{uuid.uuid4().hex[:12]}", name=name,
+                        arguments=json.dumps(args if isinstance(args, dict) else {}))
 
 
 async def prune(db: AsyncSession, now: datetime) -> int:

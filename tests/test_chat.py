@@ -566,3 +566,50 @@ async def test_a_turn_cut_short_does_not_break_the_conversation(
     assert not any(m.get("tool_calls") for m in sent)  # the unanswered call is left out
     assert [m["content"] for m in sent if m["role"] == "user"][-2:] == [
         "And tomorrow?", "Hello again, anything urgent?"]
+
+
+# A tool call the model wrote as text (seen with some models), exactly as one appeared.
+WRITTEN_CALL = ('{"name":"get_trips","parameters":{"{"type":"function","name":"get_trips",'
+                '"parameters":{}}}}')
+
+
+async def test_a_tool_call_written_as_text_is_run_not_shown(client: AsyncClient,
+                                                            model: FakeModel) -> None:
+    h = await _login(client)
+    model.replies = [text_reply(WRITTEN_CALL), text_reply("You have no trips planned yet.")]
+    events = await _chat(client, h, "Plan a 5-day Dubai trip from Mumbai")
+    shown = "".join(e["delta"] for e in events if e["type"] == "text")
+    assert shown == "You have no trips planned yet."
+    assert [e["status"] for e in events if e["type"] == "tool"] == ["running", "done"]
+    # The model sees a proper call and its result, so it can carry on.
+    follow_up = model.requests[1]["messages"]
+    assert follow_up[-2]["tool_calls"][0]["function"]["name"] == "get_trips"
+    assert follow_up[-1]["role"] == "tool"
+
+
+async def test_ordinary_answers_still_stream_as_they_come(client: AsyncClient,
+                                                         model: FakeModel) -> None:
+    h = await _login(client)
+    model.replies = [text_reply("Dubai in March is warm and dry.")]
+    events = await _chat(client, h, "Is March good for Dubai?")
+    deltas = [e["delta"] for e in events if e["type"] == "text"]
+    assert len(deltas) == 2 and "".join(deltas) == "Dubai in March is warm and dry."
+
+
+@pytest.mark.parametrize(("text", "name", "args"), [
+    ('{"name": "get_trips", "parameters": {}}', "get_trips", {}),
+    ('```json\n{"name": "get_trips", "arguments": "{}"}\n```', "get_trips", {}),
+    ('{"type": "function", "function": {"name": "get_trips", "parameters": {}}}', "get_trips", {}),
+    (WRITTEN_CALL, "get_trips", {}),
+])
+def test_written_tool_calls_are_recognised(text: str, name: str, args: dict) -> None:
+    call = engine.text_tool_call(text, {"get_trips"})
+    assert call is not None and call.name == name and json.loads(call.arguments) == args
+
+
+@pytest.mark.parametrize("text", [
+    "Here's a plan for Dubai.", '{"name": "delete_everything", "parameters": {}}',
+    '{"city": "Dubai"}', "",
+])
+def test_other_text_isnt_taken_for_a_tool_call(text: str) -> None:
+    assert engine.text_tool_call(text, {"get_trips"}) is None
