@@ -108,6 +108,8 @@ On the website, sign-in uses a secure, httpOnly, same-site cookie instead of sto
 
 ## Everyday operations
 
+**Server settings without a restart:** in the app, Admin → Server settings changes the mail check interval, the default inbox days, how long news is cached, check intervals, assistant limits, AI time limits, approval expiry, trusted-device days, alert retries and how long data is kept. A saved value replaces the `.env` one within about 30 seconds in the API and the worker, and every change is in the activity log. "Use .env value" undoes it. Secrets, addresses and anything that needs a restart stay in `.env`.
+
 All commands run in the `personal-ai-agent-backend` folder. To shorten them:
 
 ```bash

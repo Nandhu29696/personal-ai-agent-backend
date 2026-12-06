@@ -126,3 +126,12 @@ def _no_live_news(monkeypatch) -> None:
     news.reset()
     monkeypatch.setattr(news, "transport", httpx.MockTransport(
         lambda _request: httpx.Response(200, content=EMPTY_FEED)))
+
+
+@pytest.fixture(autouse=True)
+def _env_settings():  # noqa: ANN202
+    """Settings an admin saved in one test don't carry over into the next."""
+    from app.services import runtime_settings  # noqa: PLC0415
+    runtime_settings.reset()
+    yield
+    runtime_settings.reset()

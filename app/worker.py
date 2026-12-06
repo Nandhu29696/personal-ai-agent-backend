@@ -37,7 +37,7 @@ from app.models import JobExecution, JobRun, Notification, Reminder, WorkerHeart
 from app.models.base import utcnow
 from app.news.service import digests_due
 from app.notifications.service import deliver, notify_for_reminder
-from app.services import approvals, retention, usage
+from app.services import approvals, retention, runtime_settings, usage
 from app.travel.service import check_trips
 from app.weather.climate import watch_due as climate_watch_due
 from app.weather.service import check_due_places
@@ -290,6 +290,8 @@ async def tick() -> dict[str, int]:
 async def _loop(name: str, run: Callable[[], Awaitable[dict[str, int]]], every: float,
                 stop: asyncio.Event, worker_id: str) -> None:
     while not stop.is_set():
+        # Settings an admin changed in the app (check intervals, retention, …).
+        await runtime_settings.reload_if_stale(SessionLocal)
         try:
             counts = await run()
             if any(counts.values()):

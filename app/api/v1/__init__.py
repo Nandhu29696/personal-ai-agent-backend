@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.v1 import (
     admin,
+    admin_settings,
     admin_usage,
     agents,
     approvals,
@@ -36,3 +37,4 @@ router.include_router(assistant.router)
 router.include_router(chat.router)
 router.include_router(admin.router)
 router.include_router(admin_usage.router)
+router.include_router(admin_settings.router)

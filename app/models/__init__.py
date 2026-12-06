@@ -27,6 +27,7 @@ from app.models.phase3 import (
 )
 from app.models.phase4 import Trip
 from app.models.phase7 import AssistantSettings, DailyBrief, StandingRule
+from app.models.settings import AppSetting
 from app.models.tasks import (
     ActionExecution,
     Approval,
@@ -55,6 +56,7 @@ __all__ = [
     "AssistantMessage",
     "Conversation",
     "ApiUsage",
+    "AppSetting",
     "LlmPrice",
     "ActionExecution",
     "Appointment",
