@@ -77,12 +77,15 @@ def _headers(payload: dict) -> dict[str, str]:
     return {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
 
 
-async def get_metadata(token: str, message_id: str) -> Meta:
+async def get_metadata(token: str, message_id: str) -> Meta | None:
+    """A message's headers, or None if it was deleted since Gmail listed it (spam, say)."""
     params = [("format", "metadata"), ("metadataHeaders", "From"),
               ("metadataHeaders", "Subject")]
     async with google._client() as c:
-        data = _check(await c.get(f"{BASE}/messages/{message_id}", headers=_auth(token),
-                                  params=params))
+        res = await c.get(f"{BASE}/messages/{message_id}", headers=_auth(token), params=params)
+    if res.status_code == 404:
+        return None
+    data = _check(res)
     h = _headers(data.get("payload", {}))
     name, addr = parseaddr(h.get("from", ""))
     return Meta(

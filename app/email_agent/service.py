@@ -92,7 +92,9 @@ async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
             if message_id in known:
                 continue
             meta = await _call(db, conn, lambda t, m=message_id: gmail.get_metadata(t, m))
-            if {"DRAFT", "SENT"} & set(meta.label_ids):
+            # Gone already (deleted, or spam removed): skip it. Failing here would stop every
+            # later sync at the same message, and new mail would never arrive.
+            if meta is None or {"DRAFT", "SENT"} & set(meta.label_ids):
                 continue
             row = EmailMessage(
                 owner_user_id=conn.owner_user_id, connection_id=connection_id,

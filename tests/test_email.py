@@ -18,7 +18,7 @@ from app.email_agent.service import sync_due
 from app.email_agent.triage import categorize
 from app.integrations import gmail, google
 from app.main import app
-from app.models import EmailMessage, Notification, Task, User
+from app.models import EmailMessage, EmailSyncState, Notification, Task, User
 from app.services import approvals, llm
 from tests.test_calendar import finish
 
@@ -97,7 +97,8 @@ class FakeGmail:
         if path.endswith("/messages"):
             return httpx.Response(200, json={"messages": [{"id": k} for k in self.messages]})
         if "/messages/" in path:
-            return httpx.Response(200, json=self.messages[path.rsplit("/", 1)[1]])
+            found = self.messages.get(path.rsplit("/", 1)[1])
+            return httpx.Response(200, json=found) if found else httpx.Response(404)
         if path.endswith("/history"):
             if self.history_expired:
                 return httpx.Response(404)
@@ -220,6 +221,23 @@ async def test_incremental_sync_notifies_new_reply_needed(
     async with db_session_factory() as db:
         n = await db.scalar(select(Notification).where(Notification.source_agent == "email"))
         assert n.title == "Priya: Budget"
+
+
+async def test_a_message_deleted_before_its_fetched_doesnt_block_new_mail(
+    client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
+) -> None:
+    h = await _login(client)
+    await _connect_and_sync(client, h, db_session_factory)
+    # Gmail listed "gone" as added, but it was deleted (spam) before we asked for it.
+    fake_gmail.messages["m4"] = _meta("m4", "t4", "Priya <priya@work.example>", "Budget",
+                                      "Could you review the budget sheet?", days_ago=0)
+    fake_gmail.new_ids = ["gone", "m4"]
+    res = (await client.post("/api/v1/email/sync", headers=h)).json()
+    assert res["new_messages"] == 1
+    overview = (await client.get("/api/v1/email/overview", headers=h)).json()
+    assert overview["last_error"] is None
+    async with db_session_factory() as db:
+        assert (await db.scalar(select(EmailSyncState))).history_id == "200"  # moved on
 
 
 async def test_expired_history_falls_back_to_full_sync(
