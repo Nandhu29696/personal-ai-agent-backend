@@ -16,10 +16,14 @@ async def _login(client: AsyncClient, email: str = EMAIL) -> dict:
     return {"Authorization": f"Bearer {res.json()['access_token']}"}
 
 
-async def _enabled(client: AsyncClient, email: str = EMAIL) -> dict:
+async def _enabled(client: AsyncClient, email: str = EMAIL, details: bool = False) -> dict:
     h = await _login(client, email)
     res = await client.put("/api/v1/health/profile", headers=h, json={"enabled": True})
     assert res.status_code == 200 and res.json()["consented_at"]
+    assert res.json()["alert_details"] is False  # private unless the person turns it on
+    if details:
+        res = await client.put("/api/v1/health/profile", headers=h, json={"alert_details": True})
+        assert res.json()["alert_details"] is True
     return h
 
 
@@ -81,9 +85,10 @@ async def test_medicine_is_encrypted_and_private(client: AsyncClient, db_session
     assert [m["name"] for m in export.json()["medications"]] == ["Amoxicillin"]
 
 
-async def _schedule(client: AsyncClient, db_session_factory, **extra) -> tuple[dict, str]:
+async def _schedule(client: AsyncClient, db_session_factory, details: bool = True,
+                    **extra) -> tuple[dict, str]:
     """A 09:00 daily medicine that has existed since January, for clock-controlled tests."""
-    h = await _enabled(client)
+    h = await _enabled(client, details=details)
     body = {"name": "Vitamin D", "dose": "1 tablet", "times": ["09:00"],
             "start_date": "2026-01-01", **extra}
     med = (await client.post("/api/v1/health/medications", headers=h, json=body)).json()
@@ -141,7 +146,7 @@ async def test_taking_counts_pills_and_warns_to_refill(client: AsyncClient,
 
 
 async def test_appointment_reminders(client: AsyncClient, db_session_factory) -> None:
-    h = await _enabled(client)
+    h = await _enabled(client, details=True)
     starts = datetime(2026, 3, 5, 10, 30, tzinfo=UTC)
     res = await client.post("/api/v1/health/appointments", headers=h, json={
         "title": "Dentist", "starts_at": starts.isoformat(), "place": "Main St"})
@@ -152,6 +157,40 @@ async def test_appointment_reminders(client: AsyncClient, db_session_factory) ->
         await health.health_due(db, datetime(2026, 3, 4, 20, 0, tzinfo=UTC))
         await health.health_due(db, datetime(2026, 3, 5, 9, 45, tzinfo=UTC))
     assert await _health_notes(db_session_factory) == ["Tomorrow: Dentist", "In 1 hour: Dentist"]
+
+
+async def _health_alerts(db_session_factory) -> list[tuple[str, str]]:
+    async with db_session_factory() as db:
+        rows = (await db.scalars(select(Notification).where(Notification.source_agent == "health")
+                                 .order_by(Notification.created_at))).all()
+        return [(n.title, n.body) for n in rows]
+
+
+async def test_alerts_keep_medicines_and_appointments_private_by_default(
+        client: AsyncClient, db_session_factory) -> None:
+    """Alerts can show on a lock screen: no medicine or appointment names unless asked for."""
+    h, med_id = await _schedule(client, db_session_factory, details=False,
+                                pills_left=3, refill_at=2)
+    await client.post("/api/v1/health/appointments", headers=h, json={
+        "title": "Cardiology", "starts_at": datetime(2026, 3, 2, 15, 30, tzinfo=UTC).isoformat(),
+        "place": "City Clinic", "notes": "Bring scans"})
+    day = datetime(2026, 3, 2, tzinfo=UTC)
+    async with db_session_factory() as db:
+        await health.health_due(db, day + timedelta(hours=8))
+        await health.health_due(db, day + timedelta(hours=9, minutes=1))
+        await health.health_due(db, day + timedelta(hours=10, minutes=5))
+        await health.health_due(db, day + timedelta(hours=14, minutes=45))
+        dose = await db.scalar(select(MedicationDose).where(
+            MedicationDose.medication_id == med_id).order_by(MedicationDose.scheduled_at))
+    await client.post(f"/api/v1/health/doses/{dose.id}", headers=h, json={"status": "taken"})
+    alerts = await _health_alerts(db_session_factory)
+    assert [t for t, _ in alerts] == [
+        "Today: health appointment", "Time for your medicine", "Did you take your medicine?",
+        "Health appointment in 1 hour", "Time to refill a medicine"]
+    text = " ".join(f"{t} {b}" for t, b in alerts)
+    for secret in ("Vitamin D", "1 tablet", "Cardiology", "City Clinic", "Bring scans"):
+        assert secret not in text
+    assert "15:30" in text and "09:00" in text  # times are still useful and not revealing
 
 
 async def test_supervisor_routes_health_and_respects_off(client: AsyncClient) -> None:

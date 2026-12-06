@@ -40,6 +40,14 @@ BATCH = 200
 
 # ---- profile ----------------------------------------------------------------------------
 
+async def show_details(db: AsyncSession, user_id: uuid.UUID) -> bool:
+    """Alerts can show up on a lock screen, so they name a medicine or an appointment only
+    when the person turned on "Show details in alerts". Otherwise they say what kind of
+    thing is due, and the details are in the app."""
+    return bool(await db.scalar(
+        select(HealthProfile.alert_details).where(HealthProfile.user_id == user_id)))
+
+
 async def get_profile(db: AsyncSession, user_id: uuid.UUID) -> HealthProfile:
     row = await db.get(HealthProfile, user_id)
     if row is None:
@@ -118,9 +126,13 @@ async def record_dose(db: AsyncSession, dose: MedicationDose, status: str,
     if (med.refill_at is not None and med.pills_left <= med.refill_at
             and not med.refill_warned and med.active):
         med.refill_warned = True
-        name = unseal(med.name_enc, med.owner_user_id) or "Your medicine"
-        await notify(db, med.owner_user_id, AGENT, f"Time to refill {name}",
-                     f"{med.pills_left} left.", now)
+        if await show_details(db, med.owner_user_id):
+            name = unseal(med.name_enc, med.owner_user_id) or "your medicine"
+            await notify(db, med.owner_user_id, AGENT, f"Time to refill {name}",
+                         f"{med.pills_left} left.", now)
+        else:
+            await notify(db, med.owner_user_id, AGENT, "Time to refill a medicine",
+                         f"{med.pills_left} left. Open Health to see which one.", now)
 
 
 # ---- worker job -------------------------------------------------------------------------
@@ -169,12 +181,16 @@ async def _dose_reminders(db: AsyncSession, now: datetime) -> int:
         dose.reminded_at = now
         if now - dose.scheduled_at > REMIND_WINDOW:
             continue  # the worker was down; a late ping is worse than none
-        name = unseal(med.name_enc, med.owner_user_id) or "your medicine"
-        dose_text = unseal(med.dose_enc, med.owner_user_id)
         # The user chose this time, so it goes even in quiet hours.
-        await notify(db, med.owner_user_id, AGENT, f"Time for {name}",
-                     f"{dose_text}. Mark it taken in Health." if dose_text
-                     else "Mark it taken in Health.", now, urgent=True)
+        if await show_details(db, med.owner_user_id):
+            name = unseal(med.name_enc, med.owner_user_id) or "your medicine"
+            dose_text = unseal(med.dose_enc, med.owner_user_id)
+            await notify(db, med.owner_user_id, AGENT, f"Time for {name}",
+                         f"{dose_text}. Mark it taken in Health." if dose_text
+                         else "Mark it taken in Health.", now, urgent=True)
+        else:
+            await notify(db, med.owner_user_id, AGENT, "Time for your medicine",
+                         "Open Health to see which one and mark it taken.", now, urgent=True)
         sent += 1
 
     late = (await db.execute(
@@ -187,10 +203,15 @@ async def _dose_reminders(db: AsyncSession, now: datetime) -> int:
         .limit(BATCH).with_for_update(of=MedicationDose, skip_locked=True))).all()
     for dose, med in late:
         dose.followed_up_at = now
-        name = unseal(med.name_enc, med.owner_user_id) or "your medicine"
         tz = await user_zone(db, med.owner_user_id)
-        await notify(db, med.owner_user_id, AGENT, f"Did you take {name}?",
-                     f"It was due at {dose.scheduled_at.astimezone(tz):%H:%M}.", now)
+        due = f"{dose.scheduled_at.astimezone(tz):%H:%M}"
+        if await show_details(db, med.owner_user_id):
+            name = unseal(med.name_enc, med.owner_user_id) or "your medicine"
+            await notify(db, med.owner_user_id, AGENT, f"Did you take {name}?",
+                         f"It was due at {due}.", now)
+        else:
+            await notify(db, med.owner_user_id, AGENT, "Did you take your medicine?",
+                         f"A dose was due at {due}. Open Health to mark it.", now)
         sent += 1
 
     await db.execute(update(MedicationDose)
@@ -223,21 +244,26 @@ async def _appointment_reminders(db: AsyncSession, now: datetime) -> int:
         .limit(BATCH).with_for_update(skip_locked=True))).all()
     for appt in rows:
         tz = await user_zone(db, appt.owner_user_id)
-        title = unseal(appt.title_enc, appt.owner_user_id) or "Appointment"
-        place = unseal(appt.place_enc, appt.owner_user_id)
+        details = await show_details(db, appt.owner_user_id)
+        title = (unseal(appt.title_enc, appt.owner_user_id) or "Appointment") if details \
+            else "health appointment"
+        place = unseal(appt.place_enc, appt.owner_user_id) if details else None
         at = appt.starts_at.astimezone(tz)
         where = f" · {place}" if place else ""
+        more = "" if details else " Open Health for the details."
         if appt.starts_at - now <= timedelta(hours=1):
             appt.hour_before_sent = appt.day_before_sent = True
-            await notify(db, appt.owner_user_id, AGENT, f"In 1 hour: {title}",
-                         f"At {at:%H:%M}{where}.", now, urgent=True)
+            await notify(db, appt.owner_user_id, AGENT,
+                         f"In 1 hour: {title}" if details else "Health appointment in 1 hour",
+                         f"At {at:%H:%M}{where}.{more}", now, urgent=True)
             sent += 1
         elif not appt.day_before_sent and day_before_due(appt.starts_at, tz, now):
             appt.day_before_sent = True
             when = "Tomorrow" if at.date() > now.astimezone(tz).date() else "Today"
-            notes = unseal(appt.notes_enc, appt.owner_user_id)
+            notes = unseal(appt.notes_enc, appt.owner_user_id) if details else None
             await notify(db, appt.owner_user_id, AGENT, f"{when}: {title}",
-                         f"{at:%a %d %b, %H:%M}{where}." + (f" {notes}" if notes else ""), now)
+                         f"{at:%a %d %b, %H:%M}{where}." + (f" {notes}" if notes else "") + more,
+                         now)
             sent += 1
     return sent
 

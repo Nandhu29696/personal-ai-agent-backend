@@ -44,6 +44,8 @@ class Profile(Base):
     language: Mapped[str] = mapped_column(String(16), default="en")
     phone: Mapped[str | None] = mapped_column(String(20))
     preferences: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    # Days of inbox mail to fetch and keep (1-30). None: GMAIL_INITIAL_SYNC_DAYS.
+    email_sync_days: Mapped[int | None]
     updated_at: Mapped[datetime | None] = mapped_column(onupdate=utcnow)
 
     user: Mapped[User] = relationship(back_populates="profile")

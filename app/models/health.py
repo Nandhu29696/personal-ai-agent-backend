@@ -27,7 +27,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, utcnow
 
-LOG_KINDS = ("water", "meal", "sleep", "exercise", "weight", "mood", "steps")
+LOG_KINDS = ("water", "meal", "sleep", "exercise", "weight", "mood", "steps",
+             "blood_pressure", "pulse", "blood_sugar", "temperature")
+# Readings the person types in. Shown as numbers only: the app never says high or low.
+VITAL_KINDS = ("blood_pressure", "pulse", "blood_sugar", "temperature")
+APPOINTMENT_KINDS = ("checkup", "test", "dental", "eye", "other")
 SYNC_SOURCES = ("health_connect", "healthkit")
 MEAL_SLOTS = ("breakfast", "lunch", "dinner", "snack")
 DOSE_STATUSES = ("pending", "taken", "skipped", "missed")
@@ -55,6 +59,10 @@ class HealthProfile(Base):
     sleep_goal_min: Mapped[int] = mapped_column(Integer, default=480)
     exercise_goal_min: Mapped[int] = mapped_column(Integer, default=30)
     include_in_brief: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Name medicines and appointments in alerts (they can show on a lock screen). Off: alerts
+    # only say a medicine or an appointment is due.
+    alert_details: Mapped[bool] = mapped_column(Boolean, default=False,
+                                                server_default=text("false"))
     # Off: tips come from fixed rules and no health data is ever sent to a model.
     ai_tips: Mapped[bool] = mapped_column(Boolean, default=False)
     # {"date": "YYYY-MM-DD", "at": iso, "tips": [...]}: model tips, refreshed a few times a day.
@@ -73,7 +81,11 @@ class HealthLog(Base):
 
     `amount` is ml for water, minutes for sleep and exercise, kcal for meals (optional),
     kg for weight, 1-5 for mood and a day's count for steps. For sleep, `logged_at` is the
-    wake-up time and `data` holds `{"start": iso, "quality": 1-4}`. Records synced from the
+    wake-up time and `data` holds `{"start": iso, "quality": 1-4}`.
+    Vitals: blood_pressure has the systolic figure in `amount` and `data`
+    `{"systolic", "diastolic"}`; pulse is bpm; blood_sugar is mg/dL with `data`
+    `{"unit": the unit typed, "context": fasting | before_meal | after_meal | bedtime |
+    random}`; temperature is °C with `data` `{"unit": "C" | "F"}`. Records synced from the
     phone carry `source` (health_connect | healthkit) and the phone's `external_id`.
     """
 
@@ -107,6 +119,9 @@ class Medication(Base):
     owner_user_id: Mapped[uuid.UUID] = _owner()
     name_enc: Mapped[str] = mapped_column(Text)
     dose_enc: Mapped[str | None] = mapped_column(Text)
+    purpose_enc: Mapped[str | None] = mapped_column(Text)  # what it's for
+    prescriber_enc: Mapped[str | None] = mapped_column(Text)
+    instructions_enc: Mapped[str | None] = mapped_column(Text)  # "with food"
     times: Mapped[list[str]] = mapped_column(JSONB, default=list)  # local "HH:MM"
     weekdays: Mapped[list[int]] = mapped_column(JSONB, default=lambda: list(range(7)))  # Mon=0
     start_date: Mapped[date] = mapped_column(Date)
@@ -152,8 +167,28 @@ class Appointment(Base):
     title_enc: Mapped[str] = mapped_column(Text)
     place_enc: Mapped[str | None] = mapped_column(Text)
     notes_enc: Mapped[str | None] = mapped_column(Text)
+    doctor_enc: Mapped[str | None] = mapped_column(Text)
+    specialty_enc: Mapped[str | None] = mapped_column(Text)
+    phone_enc: Mapped[str | None] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(16), default="other",
+                                      server_default=text("'other'"))  # APPOINTMENT_KINDS
     starts_at: Mapped[datetime]
     status: Mapped[str] = mapped_column(String(16), default="upcoming")  # upcoming/done/cancelled
     day_before_sent: Mapped[bool] = mapped_column(Boolean, default=False)
     hour_before_sent: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class MedicalProfile(Base):
+    """Height, date of birth, blood group, allergies, conditions and an emergency contact.
+
+    Kept as one encrypted JSON document (`data_enc`), bound to its owner like the other
+    health text. Shown to the person and included in their export; never sent to the AI.
+    """
+
+    __tablename__ = "medical_profiles"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    data_enc: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)

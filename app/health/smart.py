@@ -601,6 +601,7 @@ async def weekly_reports(db: AsyncSession, now: datetime) -> int:
             log.exception("health_report_failed")
             continue
         await notify(db, profile.user_id, health.AGENT, "Your health week",
-                     " ".join(data["highlights"][:3]), now)
+                     " ".join(data["highlights"][:3]) if profile.alert_details
+                     else "Your weekly health summary is ready in Health.", now)
         sent += 1
     return sent

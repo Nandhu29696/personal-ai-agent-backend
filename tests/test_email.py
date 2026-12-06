@@ -71,6 +71,7 @@ class FakeGmail:
         self.api_disabled = False
         self.connected_email = "alex@example.com"
         self.drafts: list[dict] = []
+        self.queries: list[str] = []  # the search each full sync asked Gmail for
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -95,6 +96,7 @@ class FakeGmail:
         if path.endswith("/profile"):
             return httpx.Response(200, json={"historyId": "100"})
         if path.endswith("/messages"):
+            self.queries.append(request.url.params.get("q", ""))
             return httpx.Response(200, json={"messages": [{"id": k} for k in self.messages]})
         if "/messages/" in path:
             found = self.messages.get(path.rsplit("/", 1)[1])
@@ -184,6 +186,39 @@ async def test_initial_sync_stores_metadata_only(
     assert set(EmailMessage.__table__.columns.keys()).isdisjoint({"body", "text", "html"})
     async with db_session_factory() as db:  # first sync never notifies
         assert await db.scalar(select(func.count()).select_from(Notification)) == 0
+
+
+async def test_how_many_days_of_mail_is_a_setting(
+    client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
+) -> None:
+    fake_gmail.messages["m4"] = _meta("m4", "t4", "Shop <news@shop.example>", "Old news", "x",
+                                      days_ago=10)
+    h = await _login(client)
+    await _connect_and_sync(client, h, db_session_factory)
+    assert "newer_than:14d" in fake_gmail.queries[-1]  # the server default
+    assert (await client.get("/api/v1/email/overview", headers=h)).json()["sync_days"] == 14
+
+    async def stored() -> set[str]:
+        async with db_session_factory() as db:
+            return set((await db.scalars(select(EmailMessage.gmail_id))).all())
+    assert "m4" in await stored()
+
+    # Fewer days: older mail goes at once.
+    res = await client.put("/api/v1/email/settings", headers=h, json={"sync_days": 7})
+    assert res.status_code == 200 and res.json()["sync_days"] == 7
+    assert await stored() == {"m1", "m2"}
+
+    # More days: the next sync fetches the longer window afresh.
+    res = await client.put("/api/v1/email/settings", headers=h, json={"sync_days": 30})
+    assert res.json()["sync_days"] == 30
+    res = await client.post("/api/v1/email/sync", headers=h)
+    assert res.status_code == 200, res.text
+    assert "newer_than:30d" in fake_gmail.queries[-1]
+    assert await stored() == {"m1", "m2", "m4"}
+
+    for bad in (0, 31):
+        res = await client.put("/api/v1/email/settings", headers=h, json={"sync_days": bad})
+        assert res.status_code == 422
 
 
 async def test_reconnect_then_sync_fetches_latest_email(

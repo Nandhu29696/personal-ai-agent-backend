@@ -95,6 +95,18 @@ async def messages(category: Category | None = Query(None),
     return [MessageOut.model_validate(m) for m in rows]
 
 
+class EmailSettingsIn(BaseModel):
+    sync_days: int = Field(ge=email.MIN_SYNC_DAYS, le=email.RETENTION_DAYS)
+
+
+@router.put("/settings", dependencies=[Depends(user_rate_limit("email_settings", 20, 600))])
+async def update_settings(body: EmailSettingsIn, current: CurrentUser = Depends(get_current_user),
+                          db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """How many days of inbox mail to fetch and keep."""
+    await email.set_sync_days(db, current.user.id, body.sync_days, utcnow())
+    return await overview(current, db)
+
+
 @router.post("/sync", dependencies=[Depends(user_rate_limit("email_sync", 10, 600))])
 async def sync_now(current: CurrentUser = Depends(get_current_user),
                    db: AsyncSession = Depends(get_db)) -> dict[str, Any]:

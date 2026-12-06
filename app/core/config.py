@@ -169,6 +169,8 @@ class Settings(BaseSettings):
 
     # Background worker
     worker_poll_seconds: int = 15
+    # Reminders, medicine alerts and sending: checked this often, apart from the slower jobs.
+    worker_fast_poll_seconds: int = Field(5, ge=1, le=60)
     notification_max_attempts: int = 5
 
     # Weather Agent (Open-Meteo: no key; free tier is for non-commercial use)

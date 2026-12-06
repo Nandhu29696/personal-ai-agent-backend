@@ -6,6 +6,11 @@ Rows are claimed with SELECT ... FOR UPDATE SKIP LOCKED, so several workers neve
 same reminder, and a reminder creates at most one notification (unique reminder_id).
 Delivery is at-least-once: if the process dies after sending but before committing, that
 notification can be sent again.
+
+Two loops run side by side. The fast one (every WORKER_FAST_POLL_SECONDS) fires reminders,
+medicine and appointment alerts and sends notifications; the slow one (every
+WORKER_POLL_SECONDS) does everything else. A slow Gmail sync or news refresh never holds up
+a medicine reminder.
 """
 
 import asyncio
@@ -231,32 +236,73 @@ async def _heartbeat_loop(
             pass
 
 
-async def tick() -> dict[str, int]:
-    # Order matters: anything that creates notifications runs before delivery.
-    return {
-        "reminders_fired": await _job("reminders", fire_due_reminders),
-        "calendar_tasks": await _job("calendar", calendar_sync.sync_due),
-        "weather_alerts": await _job("weather", check_due_places),
-        "climate_watch": await _job("climate_watch", climate_watch_due),
-        "emails_synced": await _job("gmail", sync_due),
-        "news_stories_updated": await _job("news_refresh", refresh_job),
-        "news_digests": await _job("news_digest", digests_due),
-        "travel_alerts": await _job("travel", check_trips),
-        "health_reminders": await _job("health", health_due),
-        "health_reports": await _job("health_week", weekly_reports),
-        "rules_fired": await _job("rules", rules_due),
-        "briefs_sent": await _job("brief", briefs_due),
-        "notifications_processed": await _job("deliver", deliver_due_notifications),
-        "approvals_unstuck": await _job("approvals_stuck", approvals.fail_stuck),
-        "usage_pruned": await _job("usage_prune", _prune_usage),
-        "conversations_pruned": await _job("assistant_prune", assistant_engine.prune),
-        "old_data_pruned": await _job("retention", retention.prune),
-    }
-
-
 async def _prune_usage(_db: AsyncSession, now: datetime) -> int:
     await usage.prune(now)
     return 0
+
+
+Job = tuple[str, str, Callable[[AsyncSession, datetime], Awaitable[int]]]
+
+# Time-critical and quick: only the database, no outside services. Order matters: what
+# creates notifications runs before delivery.
+FAST_JOBS: list[Job] = [
+    ("reminders_fired", "reminders", fire_due_reminders),
+    ("health_reminders", "health", health_due),
+    ("notifications_processed", "deliver", deliver_due_notifications),
+]
+# Everything else; some of it waits on Google, news feeds or the language model. What these
+# create is sent by the fast loop's next run.
+SLOW_JOBS: list[Job] = [
+    ("calendar_tasks", "calendar", calendar_sync.sync_due),
+    ("weather_alerts", "weather", check_due_places),
+    ("climate_watch", "climate_watch", climate_watch_due),
+    ("emails_synced", "gmail", sync_due),
+    ("news_stories_updated", "news_refresh", refresh_job),
+    ("news_digests", "news_digest", digests_due),
+    ("travel_alerts", "travel", check_trips),
+    ("health_reports", "health_week", weekly_reports),
+    ("rules_fired", "rules", rules_due),
+    ("briefs_sent", "brief", briefs_due),
+    ("approvals_unstuck", "approvals_stuck", approvals.fail_stuck),
+    ("usage_pruned", "usage_prune", _prune_usage),
+    ("conversations_pruned", "assistant_prune", assistant_engine.prune),
+    ("old_data_pruned", "retention", retention.prune),
+]
+
+
+async def _run(jobs: list[Job]) -> dict[str, int]:
+    return {key: await _job(name, fn) for key, name, fn in jobs}
+
+
+async def fast_tick() -> dict[str, int]:
+    return await _run(FAST_JOBS)
+
+
+async def slow_tick() -> dict[str, int]:
+    return await _run(SLOW_JOBS)
+
+
+async def tick() -> dict[str, int]:
+    """Everything once (slow jobs first, so what they create is delivered in the same run)."""
+    slow = await slow_tick()
+    return {**slow, **await fast_tick()}
+
+
+async def _loop(name: str, run: Callable[[], Awaitable[dict[str, int]]], every: float,
+                stop: asyncio.Event, worker_id: str) -> None:
+    while not stop.is_set():
+        try:
+            counts = await run()
+            if any(counts.values()):
+                log.info("worker_tick", worker_id=worker_id, loop=name, **counts)
+        except Exception:  # noqa: BLE001 - _job already isolates jobs; keep the loop alive
+            log.exception("worker_loop_failed", loop=name)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=every)
+        except TimeoutError:
+            pass
+
+
 
 
 async def main() -> None:
@@ -271,20 +317,17 @@ async def main() -> None:
         except NotImplementedError:  # Windows: Ctrl+C raises KeyboardInterrupt instead
             pass
     poll = get_settings().worker_poll_seconds
+    fast = min(poll, get_settings().worker_fast_poll_seconds)
     worker_id = f"worker-{uuid.uuid4().hex[:12]}"
     worker_started_at = utcnow()
-    log.info("worker_started", worker_id=worker_id, poll_seconds=poll)
+    log.info("worker_started", worker_id=worker_id, poll_seconds=poll, fast_poll_seconds=fast)
     heartbeat_task = asyncio.create_task(
         _heartbeat_loop(worker_id, worker_started_at, poll, stop))
     try:
-        while not stop.is_set():
-            counts = await tick()
-            if any(counts.values()):
-                log.info("worker_tick", worker_id=worker_id, **counts)
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=poll)
-            except TimeoutError:
-                pass
+        await asyncio.gather(
+            _loop("fast", fast_tick, fast, stop, worker_id),
+            _loop("slow", slow_tick, poll, stop, worker_id),
+        )
     finally:
         stop.set()
         await heartbeat_task

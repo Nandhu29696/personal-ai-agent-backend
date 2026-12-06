@@ -296,6 +296,46 @@ async def test_a_stuck_job_is_stopped_and_the_rest_carry_on(db_session_factory,
     assert await worker._job("test_quick", quick) == 3
 
 
+async def test_reminders_and_delivery_keep_running_while_a_slow_job_works(
+        db_session_factory, monkeypatch) -> None:
+    """The slow loop (Gmail, news, weather) never holds up the fast one (reminders, sending)."""
+    import asyncio
+    monkeypatch.setattr(worker, "SessionLocal", db_session_factory)
+    release = asyncio.Event()
+    fast_runs: list[int] = []
+
+    async def slow_gmail(_db, _now) -> int:  # noqa: ANN001
+        await release.wait()  # a sync that takes a long time
+        return 1
+
+    async def send(_db, _now) -> int:  # noqa: ANN001
+        fast_runs.append(1)
+        return 0
+
+    monkeypatch.setattr(worker, "SLOW_JOBS", [("emails_synced", "test_slow", slow_gmail)])
+    monkeypatch.setattr(worker, "FAST_JOBS", [("notifications_processed", "test_fast", send)])
+    stop = asyncio.Event()
+    loops = asyncio.gather(
+        worker._loop("fast", worker.fast_tick, 0.05, stop, "test"),
+        worker._loop("slow", worker.slow_tick, 0.05, stop, "test"),
+    )
+    for _ in range(200):
+        if len(fast_runs) >= 3:
+            break
+        await asyncio.sleep(0.05)
+    assert len(fast_runs) >= 3 and not release.is_set()  # sent three times, Gmail still busy
+    stop.set()
+    release.set()
+    await asyncio.wait_for(loops, 10)
+
+
+def test_time_critical_jobs_are_in_the_fast_loop() -> None:
+    fast = {name for _, name, _ in worker.FAST_JOBS}
+    slow = {name for _, name, _ in worker.SLOW_JOBS}
+    assert fast == {"reminders", "health", "deliver"}
+    assert not fast & slow and {"gmail", "news_refresh", "weather", "brief"} <= slow
+
+
 # ---------- health ----------
 
 async def test_appointments_waiting_for_their_hour_dont_crowd_out_due_ones(
@@ -318,7 +358,7 @@ async def test_appointments_waiting_for_their_hour_dont_crowd_out_due_ones(
         await db.commit()
     async with db_session_factory() as db:
         [n] = (await db.scalars(select(Notification))).all()
-    assert n.title == "In 1 hour: Dentist"
+    assert n.title == "Health appointment in 1 hour"  # private unless details are turned on
 
 
 async def test_every_medicine_is_planned_past_one_page(db_session_factory,

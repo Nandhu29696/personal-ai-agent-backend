@@ -4,13 +4,21 @@ Everything except the profile needs the agent turned on (the consent screen). Fr
 encrypted on the way in and decrypted on the way out; see app.health.secure.
 """
 
+import json
 import re
 import uuid
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,7 +28,14 @@ from app.core.database import get_db
 from app.health import service as health
 from app.health import smart
 from app.health.secure import seal, unseal
-from app.models import Appointment, HealthLog, HealthProfile, Medication, MedicationDose
+from app.models import (
+    Appointment,
+    HealthLog,
+    HealthProfile,
+    MedicalProfile,
+    Medication,
+    MedicationDose,
+)
 from app.models.base import utcnow
 from app.services.timeutil import day_bounds, user_zone
 
@@ -59,6 +74,7 @@ class ProfileOut(BaseModel):
     sleep_goal_min: int
     exercise_goal_min: int
     include_in_brief: bool
+    alert_details: bool
     ai_tips: bool
     steps_goal: int
     sync_source: str | None
@@ -88,10 +104,14 @@ class ProfileUpdate(BaseModel):
     exercise_goal_min: int | None = Field(default=None, ge=0, le=600)
     steps_goal: int | None = Field(default=None, ge=500, le=50_000)
     include_in_brief: bool | None = None
+    alert_details: bool | None = None
     ai_tips: bool | None = None
 
 
-LogKind = Literal["water", "meal", "sleep", "exercise", "weight", "mood", "steps"]
+LogKind = Literal["water", "meal", "sleep", "exercise", "weight", "mood", "steps",
+                  "blood_pressure", "pulse", "blood_sugar", "temperature"]
+SugarContext = Literal["fasting", "before_meal", "after_meal", "bedtime", "random"]
+MMOL_TO_MGDL = 18.016
 
 
 class LogIn(BaseModel):
@@ -102,9 +122,49 @@ class LogIn(BaseModel):
     note: str | None = Field(default=None, max_length=500)
     sleep_start: AwareDatetime | None = None
     quality: int | None = Field(default=None, ge=1, le=4)
+    # Vitals. Blood pressure: both figures. Blood sugar: mg/dL or mmol/L, and when it was
+    # taken. Temperature: C or F. Stored in mg/dL and °C; what was typed is kept for display.
+    systolic: int | None = Field(default=None, ge=60, le=260)
+    diastolic: int | None = Field(default=None, ge=30, le=160)
+    unit: Literal["mg/dL", "mmol/L", "C", "F"] | None = None
+    context: SugarContext | None = None
+    _vital: dict[str, Any] = PrivateAttr(default_factory=dict)
+
+    def vital_data(self) -> dict[str, Any]:
+        """What's kept in `data` for a vital reading (set by the check below)."""
+        return dict(self._vital)
 
     @model_validator(mode="after")
     def _check(self) -> "LogIn":
+        if self.kind == "blood_pressure":
+            if not (self.systolic and self.diastolic):
+                raise ValueError("Blood pressure needs both figures, like 120/80")
+            if self.diastolic >= self.systolic:
+                raise ValueError("The first figure (systolic) is the higher one")
+            self.amount = self.systolic
+            self._vital = {"systolic": self.systolic, "diastolic": self.diastolic}
+        if self.kind == "pulse" and not (self.amount and 25 <= self.amount <= 250):
+            raise ValueError("Pulse is beats per minute, 25 to 250")
+        if self.kind == "blood_sugar":
+            unit = self.unit or "mg/dL"
+            if unit not in ("mg/dL", "mmol/L"):
+                raise ValueError("Blood sugar is in mg/dL or mmol/L")
+            typed = self.amount or 0
+            low, high = (1, 35) if unit == "mmol/L" else (20, 600)
+            if not low <= typed <= high:
+                raise ValueError(f"Blood sugar in {unit} is {low} to {high}")
+            self.amount = round(typed * MMOL_TO_MGDL if unit == "mmol/L" else typed, 1)
+            self._vital = {"unit": unit, "value": typed, "context": self.context or "random"}
+        if self.kind == "temperature":
+            unit = self.unit or "C"
+            if unit not in ("C", "F"):
+                raise ValueError("Temperature is in C or F")
+            typed = self.amount or 0
+            low, high = (86, 113) if unit == "F" else (30, 45)
+            if not low <= typed <= high:
+                raise ValueError(f"Temperature in °{unit} is {low} to {high}")
+            self.amount = round((typed - 32) * 5 / 9 if unit == "F" else typed, 2)
+            self._vital = {"unit": unit, "value": typed}
         if self.kind == "water" and not self.amount:
             raise ValueError("Water needs an amount in ml")
         if self.kind == "exercise" and not self.amount:
@@ -140,6 +200,9 @@ class LogOut(BaseModel):
 class MedicationIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     dose: str | None = Field(default=None, max_length=120)
+    purpose: str | None = Field(default=None, max_length=120)  # what it's for
+    prescribed_by: str | None = Field(default=None, max_length=120)
+    instructions: str | None = Field(default=None, max_length=200)  # "with food"
     times: list[str] = Field(min_length=1, max_length=8)
     weekdays: list[int] = Field(default_factory=lambda: list(range(7)), min_length=1)
     start_date: date | None = None
@@ -168,6 +231,9 @@ class MedicationIn(BaseModel):
 class MedicationUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     dose: str | None = Field(default=None, max_length=120)
+    purpose: str | None = Field(default=None, max_length=120)
+    prescribed_by: str | None = Field(default=None, max_length=120)
+    instructions: str | None = Field(default=None, max_length=200)
     times: list[str] | None = Field(default=None, min_length=1, max_length=8)
     weekdays: list[int] | None = Field(default=None, min_length=1)
     end_date: date | None = None
@@ -196,6 +262,9 @@ class MedicationOut(BaseModel):
     id: uuid.UUID
     name: str
     dose: str | None
+    purpose: str | None = None
+    prescribed_by: str | None = None
+    instructions: str | None = None
     times: list[str]
     weekdays: list[int]
     start_date: date
@@ -222,11 +291,18 @@ class DoseUpdate(BaseModel):
     status: Literal["taken", "skipped", "pending"]
 
 
+AppointmentKind = Literal["checkup", "test", "dental", "eye", "other"]
+
+
 class AppointmentIn(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     starts_at: AwareDatetime
     place: str | None = Field(default=None, max_length=200)
     notes: str | None = Field(default=None, max_length=500)
+    doctor: str | None = Field(default=None, max_length=120)  # doctor or clinic
+    specialty: str | None = Field(default=None, max_length=80)
+    phone: str | None = Field(default=None, max_length=30, pattern=r"^[0-9+()\-. ]*$")
+    kind: AppointmentKind = "other"
 
 
 class AppointmentUpdate(BaseModel):
@@ -234,6 +310,10 @@ class AppointmentUpdate(BaseModel):
     starts_at: AwareDatetime | None = None
     place: str | None = Field(default=None, max_length=200)
     notes: str | None = Field(default=None, max_length=500)
+    doctor: str | None = Field(default=None, max_length=120)
+    specialty: str | None = Field(default=None, max_length=80)
+    phone: str | None = Field(default=None, max_length=30, pattern=r"^[0-9+()\-. ]*$")
+    kind: AppointmentKind | None = None
     status: Literal["upcoming", "done", "cancelled"] | None = None
 
 
@@ -244,6 +324,10 @@ class AppointmentOut(BaseModel):
     place: str | None
     notes: str | None
     status: str
+    doctor: str | None = None
+    specialty: str | None = None
+    phone: str | None = None
+    kind: str = "other"
 
 
 class TodayOut(BaseModel):
@@ -269,6 +353,7 @@ def _profile_out(p: HealthProfile) -> ProfileOut:
                       water_goal_ml=p.water_goal_ml, sleep_goal_min=p.sleep_goal_min,
                       exercise_goal_min=p.exercise_goal_min,
                       include_in_brief=p.include_in_brief, ai_tips=p.ai_tips,
+                      alert_details=p.alert_details,
                       steps_goal=p.steps_goal, sync_source=p.sync_source,
                       last_synced_at=p.last_synced_at,
                       devices=sorted((DeviceOut(name=n, last_seen=v["last_seen"], kinds=v["kinds"])
@@ -292,7 +377,10 @@ def _log_out(row: HealthLog) -> LogOut:
 def _appt_out(a: Appointment) -> AppointmentOut:
     return AppointmentOut(id=a.id, title=unseal(a.title_enc, a.owner_user_id) or "",
                           starts_at=a.starts_at, place=unseal(a.place_enc, a.owner_user_id),
-                          notes=unseal(a.notes_enc, a.owner_user_id), status=a.status)
+                          notes=unseal(a.notes_enc, a.owner_user_id), status=a.status,
+                          doctor=unseal(a.doctor_enc, a.owner_user_id),
+                          specialty=unseal(a.specialty_enc, a.owner_user_id),
+                          phone=unseal(a.phone_enc, a.owner_user_id), kind=a.kind or "other")
 
 
 def _needs_refill(m: Medication) -> bool:
@@ -362,7 +450,11 @@ async def _week_marks(db: AsyncSession, med: Medication, now: datetime,
 async def _med_out(db: AsyncSession, med: Medication, now: datetime, tz: Any) -> MedicationOut:
     return MedicationOut(
         id=med.id, name=unseal(med.name_enc, med.owner_user_id) or "",
-        dose=unseal(med.dose_enc, med.owner_user_id), times=med.times, weekdays=med.weekdays,
+        dose=unseal(med.dose_enc, med.owner_user_id),
+        purpose=unseal(med.purpose_enc, med.owner_user_id),
+        prescribed_by=unseal(med.prescriber_enc, med.owner_user_id),
+        instructions=unseal(med.instructions_enc, med.owner_user_id),
+        times=med.times, weekdays=med.weekdays,
         start_date=med.start_date, end_date=med.end_date, pills_left=med.pills_left,
         refill_at=med.refill_at, missed_alert=med.missed_alert, active=med.active,
         needs_refill=_needs_refill(med), last_7_days=await _week_marks(db, med, now, tz))
@@ -465,7 +557,7 @@ async def add_log(body: LogIn, current: CurrentUser = Depends(get_current_user),
     logged_at = body.logged_at or now
     if logged_at > now + timedelta(minutes=5):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "That time is in the future")
-    data: dict[str, Any] = {}
+    data: dict[str, Any] = body.vital_data()
     if body.kind == "sleep":
         data = {"start": body.sleep_start.isoformat() if body.sleep_start else None,
                 "quality": body.quality}
@@ -478,15 +570,16 @@ async def add_log(body: LogIn, current: CurrentUser = Depends(get_current_user),
 
 
 @router.get("/logs", response_model=list[LogOut])
-async def list_logs(kind: LogKind | None = None, days: int = Query(default=7, ge=1, le=90),
+async def list_logs(kind: list[LogKind] | None = Query(default=None),
+                    days: int = Query(default=7, ge=1, le=365),
                     current: CurrentUser = Depends(get_current_user),
                     db: AsyncSession = Depends(get_db)) -> list[LogOut]:
     uid = current.user.id
     await _enabled(db, uid)
     query = select(HealthLog).where(HealthLog.owner_user_id == uid,
                                     HealthLog.logged_at >= utcnow() - timedelta(days=days))
-    if kind:
-        query = query.where(HealthLog.kind == kind)
+    if kind:  # one or more: ?kind=pulse&kind=blood_pressure
+        query = query.where(HealthLog.kind.in_(kind))
     rows = (await db.scalars(query.order_by(HealthLog.logged_at.desc()).limit(500))).all()
     return [_log_out(r) for r in rows]
 
@@ -528,7 +621,10 @@ async def add_medication(body: MedicationIn, current: CurrentUser = Depends(get_
     now = utcnow()
     tz = await user_zone(db, uid)
     med = Medication(owner_user_id=uid, name_enc=seal(body.name, uid),
-                     dose_enc=seal(body.dose, uid), times=body.times, weekdays=body.weekdays,
+                     dose_enc=seal(body.dose, uid), purpose_enc=seal(body.purpose, uid),
+                     prescriber_enc=seal(body.prescribed_by, uid),
+                     instructions_enc=seal(body.instructions, uid),
+                     times=body.times, weekdays=body.weekdays,
                      start_date=body.start_date or now.astimezone(tz).date(),
                      end_date=body.end_date, pills_left=body.pills_left,
                      refill_at=body.refill_at, missed_alert=body.missed_alert, active=True,
@@ -553,8 +649,11 @@ async def update_medication(med_id: uuid.UUID, body: MedicationUpdate,
     if "name" in changes and changes["name"]:
         med.name_enc = seal(changes.pop("name"), uid)
     changes.pop("name", None)
-    if "dose" in changes:
-        med.dose_enc = seal(changes.pop("dose"), uid)
+    for field, column in (("dose", "dose_enc"), ("purpose", "purpose_enc"),
+                          ("prescribed_by", "prescriber_enc"),
+                          ("instructions", "instructions_enc")):
+        if field in changes:
+            setattr(med, column, seal(changes.pop(field), uid))
     reschedule = any(k in changes for k in ("times", "weekdays", "end_date", "active"))
     for key, value in changes.items():
         if value is not None or key == "end_date":
@@ -623,6 +722,8 @@ async def add_appointment(body: AppointmentIn, current: CurrentUser = Depends(ge
     await _enabled(db, uid)
     appt = Appointment(owner_user_id=uid, title_enc=seal(body.title, uid),
                        place_enc=seal(body.place, uid), notes_enc=seal(body.notes, uid),
+                       doctor_enc=seal(body.doctor, uid), specialty_enc=seal(body.specialty, uid),
+                       phone_enc=seal(body.phone, uid), kind=body.kind,
                        starts_at=body.starts_at, status="upcoming", day_before_sent=False,
                        hour_before_sent=False)
     db.add(appt)
@@ -641,10 +742,11 @@ async def update_appointment(appt_id: uuid.UUID, body: AppointmentUpdate,
     changes = body.model_dump(exclude_unset=True)
     if changes.get("title"):
         appt.title_enc = seal(changes["title"], uid)
-    if "place" in changes:
-        appt.place_enc = seal(changes["place"], uid)
-    if "notes" in changes:
-        appt.notes_enc = seal(changes["notes"], uid)
+    for field in ("place", "notes", "doctor", "specialty", "phone"):
+        if field in changes:
+            setattr(appt, f"{field}_enc", seal(changes[field], uid))
+    if changes.get("kind"):
+        appt.kind = changes["kind"]
     if changes.get("starts_at") and changes["starts_at"] != appt.starts_at:
         appt.starts_at = changes["starts_at"]
         appt.day_before_sent = appt.hour_before_sent = False  # remind again for the new time
@@ -664,6 +766,78 @@ async def delete_appointment(appt_id: uuid.UUID, current: CurrentUser = Depends(
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
+
+
+# ---- medical profile --------------------------------------------------------------------
+
+BloodGroup = Literal["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
+
+
+class EmergencyContact(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    phone: str = Field(min_length=3, max_length=30, pattern=r"^[0-9+()\-. ]+$")
+    relation: str | None = Field(default=None, max_length=50)
+
+
+class MedicalInfo(BaseModel):
+    """Facts the person wants to hand: shown back as typed, never interpreted."""
+    height_cm: float | None = Field(default=None, ge=40, le=250)
+    birth_date: date | None = None
+    blood_group: BloodGroup | None = None
+    allergies: list[str] = Field(default_factory=list, max_length=20)
+    conditions: list[str] = Field(default_factory=list, max_length=20)
+    emergency_contact: EmergencyContact | None = None
+
+    @field_validator("allergies", "conditions")
+    @classmethod
+    def _items(cls, v: list[str]) -> list[str]:
+        items = [i.strip() for i in v if i and i.strip()]
+        if any(len(i) > 80 for i in items):
+            raise ValueError("Keep each item under 80 characters")
+        return list(dict.fromkeys(items))  # no repeats, order kept
+
+    @field_validator("birth_date")
+    @classmethod
+    def _born(cls, v: date | None) -> date | None:
+        if v is not None and not date(1900, 1, 1) <= v <= date.today():
+            raise ValueError("That date of birth isn't possible")
+        return v
+
+
+class MedicalOut(MedicalInfo):
+    updated_at: datetime | None = None
+
+
+async def _medical(db: AsyncSession, uid: uuid.UUID) -> MedicalOut:
+    row = await db.get(MedicalProfile, uid)
+    raw = unseal(row.data_enc, uid) if row else None
+    info = MedicalInfo.model_validate(json.loads(raw)) if raw else MedicalInfo()
+    return MedicalOut(**info.model_dump(), updated_at=row.updated_at if row else None)
+
+
+@router.get("/medical", response_model=MedicalOut)
+async def get_medical(current: CurrentUser = Depends(get_current_user),
+                      db: AsyncSession = Depends(get_db)) -> MedicalOut:
+    uid = current.user.id
+    await _enabled(db, uid)
+    return await _medical(db, uid)
+
+
+@router.put("/medical", response_model=MedicalOut,
+            dependencies=[Depends(user_rate_limit("health_medical", 30, 600))])
+async def put_medical(body: MedicalInfo, current: CurrentUser = Depends(get_current_user),
+                      db: AsyncSession = Depends(get_db)) -> MedicalOut:
+    """Replace the whole record (the app sends every field). Encrypted as one document."""
+    uid = current.user.id
+    await _enabled(db, uid)
+    row = await db.get(MedicalProfile, uid)
+    if row is None:
+        row = MedicalProfile(user_id=uid)
+        db.add(row)
+    row.data_enc = seal(body.model_dump_json(), uid)
+    row.updated_at = utcnow()
+    await db.commit()
+    return await _medical(db, uid)
 
 
 # ---- plain words ------------------------------------------------------------------------

@@ -23,12 +23,21 @@ from app.core.logging import log
 from app.email_agent.triage import CATEGORIES, categorize
 from app.integrations import gmail, google
 from app.integrations.connections import get_access_token, get_connection
-from app.models import Approval, Connection, EmailMessage, EmailSyncState, EmailThreadInsight, User
+from app.models import (
+    Approval,
+    Connection,
+    EmailMessage,
+    EmailSyncState,
+    EmailThreadInsight,
+    Profile,
+    User,
+)
 from app.models.base import utcnow
 from app.notifications.service import notify
 from app.services import approvals, llm
 
-RETENTION_DAYS = 30
+RETENTION_DAYS = 30  # the most anyone can choose to keep
+MIN_SYNC_DAYS = 1
 # More new messages than this since the last sync (the worker was off for days, say): fetch
 # the recent mailbox afresh instead, which is bounded, rather than every message one by one.
 MAX_INCREMENTAL = 300
@@ -65,11 +74,42 @@ async def _call[T](db: AsyncSession, conn: Connection, fn: Callable[[str], Await
         raise
 
 
+# ---------- how much mail ----------
+
+async def sync_days(db: AsyncSession, user_id: uuid.UUID) -> int:
+    """Days of inbox mail to fetch and keep: the person's choice, or the server default."""
+    chosen = await db.scalar(select(Profile.email_sync_days).where(Profile.user_id == user_id))
+    days = chosen or get_settings().gmail_initial_sync_days
+    return max(MIN_SYNC_DAYS, min(RETENTION_DAYS, days))
+
+
+async def set_sync_days(db: AsyncSession, user_id: uuid.UUID, days: int, now: datetime) -> None:
+    """More days: the next sync fetches the longer window afresh. Fewer: older mail goes now."""
+    before = await sync_days(db, user_id)
+    profile = await db.get(Profile, user_id)
+    if profile is None:
+        profile = Profile(user_id=user_id)
+        db.add(profile)
+    profile.email_sync_days = days
+    conn = await get_connection(db, user_id, "gmail")
+    if conn is not None:
+        if days > before:
+            state = await db.get(EmailSyncState, conn.id)
+            if state is not None:
+                state.history_id = None  # next sync is a full one over the new window
+        elif days < before:
+            await db.execute(delete(EmailMessage).where(
+                EmailMessage.connection_id == conn.id,
+                EmailMessage.received_at < now - timedelta(days=days)))
+    await db.commit()
+
+
 # ---------- sync ----------
 
 async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
     """Fetch new message metadata. Full sync first time, then Gmail history. Returns new count."""
     connection_id = conn.id
+    days = await sync_days(db, conn.owner_user_id)
     state = await db.get(EmailSyncState, connection_id)
     if state is None:
         state = EmailSyncState(connection_id=conn.id)
@@ -85,7 +125,6 @@ async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
             else:
                 full = len(ids) > MAX_INCREMENTAL
         if full:
-            days = get_settings().gmail_initial_sync_days
             history_id = await _call(db, conn, gmail.profile_history_id)
             ids = await _call(db, conn, lambda t: gmail.list_message_ids(
                 t, f"newer_than:{days}d -in:chats -in:drafts -in:sent", 200))
@@ -132,7 +171,7 @@ async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
             state.last_full_sync_at = now
         await db.execute(delete(EmailMessage).where(
             EmailMessage.connection_id == connection_id,
-            EmailMessage.received_at < now - timedelta(days=RETENTION_DAYS)))
+            EmailMessage.received_at < now - timedelta(days=days)))
         if new_needing_reply:
             first = new_needing_reply[0]
             title = (f"{first.from_name or first.from_addr}: {first.subject}"
@@ -212,6 +251,7 @@ async def overview(db: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
         "counts": counts,
         "last_sync_at": state.last_sync_at if state else None,
         "last_error": state.last_error if state else None,
+        "sync_days": await sync_days(db, user_id),
     }
 
 

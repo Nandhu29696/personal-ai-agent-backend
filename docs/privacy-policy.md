@@ -18,7 +18,7 @@ Personal AI Agent is a personal assistant app run by [operator name and address]
 | Trips you plan: destination, dates, travellers, interests, notes | The Travel Agent | Until you delete the trip or your account |
 | News topics, keywords and muted words | Picking your news | Until you change them |
 | Alert settings, push notification token of your phone, and, if you turn on WhatsApp, your phone number | Sending you alerts on the channels you choose | Until you turn the channel off or delete your account |
-| If you connect Gmail: the sender, subject, date, labels and a short snippet of recent messages, and summaries Personal AI Agent writes | Sorting and summarising your email | 30 days, or until you disconnect Gmail |
+| If you connect Gmail: the sender, subject, date, labels and a short snippet of recent messages, and summaries Personal AI Agent writes | Sorting and summarising your email | The number of days you choose (3, 7, 14 or 30; 14 unless you change it), or until you disconnect Gmail |
 | If you connect Google Calendar or Gmail: access tokens, encrypted with AES-256-GCM | Reading your calendar and email on your behalf | Until you disconnect, which also revokes access at Google |
 | A log of security-relevant events (for example "password changed") | Protecting your account | Until you delete your account |
 

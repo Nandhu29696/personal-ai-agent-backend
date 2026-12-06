@@ -4,6 +4,7 @@ from app.models.health import (
     Appointment,
     HealthLog,
     HealthProfile,
+    MedicalProfile,
     Medication,
     MedicationDose,
 )
@@ -75,6 +76,7 @@ __all__ = [
     "HealthProfile",
     "JobRun",
     "JobExecution",
+    "MedicalProfile",
     "Medication",
     "MedicationDose",
     "NewsDigest",
