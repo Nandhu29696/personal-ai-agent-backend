@@ -98,6 +98,8 @@ class UserOut(BaseModel):
     avatar_url: str | None
     profile: ProfileOut | None = None
     roles: list[str] = []
+    mfa_enabled: bool = False  # has an authenticator app set up
+    mfa_required: bool = False  # must have one (own choice, admin's switch or app-wide setting)
 
 
 class TokenPair(BaseModel):
@@ -118,3 +120,40 @@ class SendCodeOut(BaseModel):
 
 class VerifyEmailRequest(BaseModel):
     code: str = Field(pattern=r"^\s*\d{6}\s*$")
+
+
+class RegisteredOut(BaseModel):
+    """Account made, but not signed in: the emailed code must be entered first."""
+    status: str = "verify_email"
+    email: str
+    retry_after: int = 0
+    mail_sent: bool = True
+
+
+class PublicVerifyRequest(VerifyEmailRequest):
+    email: EmailStr
+
+
+class PublicResendRequest(BaseModel):
+    email: EmailStr
+
+
+class MfaRequiredOut(BaseModel):
+    """The password (or Google) was right; now the authenticator-app code."""
+    status: str = "mfa_required"
+    mfa_token: str
+
+
+class MfaLoginRequest(BaseModel):
+    mfa_token: str = Field(min_length=20, max_length=2000)
+    code: str = Field(min_length=6, max_length=12)
+    device_label: str | None = Field(default=None, max_length=100)
+
+
+class MfaSetupOut(BaseModel):
+    secret: str
+    otpauth_uri: str
+
+
+class MfaCodeRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=12)

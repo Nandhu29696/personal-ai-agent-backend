@@ -17,6 +17,7 @@ from app.core import crypto
 from app.core.config import get_settings
 from app.core.logging import log
 from app.core.security import hash_token
+from app.email_agent import cache as email_cache
 from app.integrations import google, microsoft
 from app.integrations.errors import ProviderError
 from app.models import AuditLog, Connection, EmailSyncState, OAuthState
@@ -234,11 +235,12 @@ async def _exchange_and_save(db: AsyncSession, user_id: uuid.UUID, service: str,
 
 
 async def _reset_mail_sync(db: AsyncSession, connection_id: uuid.UUID) -> None:
+    email_cache.forget_connection(connection_id)
     state = await db.get(EmailSyncState, connection_id)
     if state is None:
         db.add(EmailSyncState(connection_id=connection_id))
     else:
-        state.history_id = None  # next worker tick does a full sync
+        state.last_sync_at = None  # the next look only sets the starting point
 
 
 async def get_access_token(db: AsyncSession, conn: Connection, force_refresh: bool = False) -> str:
@@ -313,6 +315,7 @@ async def disconnect(db: AsyncSession, user_id: uuid.UUID, service: str) -> bool
         await _safe_revoke(conn.provider, blob.get("refresh_token"))
     except crypto.CryptoError:
         pass
+    email_cache.forget_connection(conn.id)  # mail read from it is dropped from memory too
     await db.delete(conn)
     db.add(AuditLog(owner_user_id=user_id, actor="user", action="integration.disconnected",
                     target=f"{conn.provider}:{service}"))

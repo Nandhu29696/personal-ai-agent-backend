@@ -14,9 +14,7 @@ from app.core.config import get_settings
 from app.integrations import open_meteo
 from app.models import (
     AssistantSettings,
-    Connection,
     DailyBrief,
-    EmailMessage,
     Notification,
     StandingRule,
 )
@@ -334,28 +332,30 @@ async def test_weather_rule_checks_the_evening_before(client: AsyncClient, meteo
     assert "90% chance of rain" in n.body
 
 
-async def test_email_rule_matches_new_mail_only(client: AsyncClient,
-                                                db_session_factory) -> None:
+async def test_email_rule_matches_new_mail_only(client: AsyncClient, db_session_factory,
+                                                monkeypatch) -> None:
+    from app.email_agent import service as email_service  # noqa: PLC0415
+    from app.email_agent.cache import Item  # noqa: PLC0415
+
     h = await _login(client)
     uid = await _user_id(client, h)
     created = datetime.now(UTC) - timedelta(hours=1)
     await _rule(db_session_factory, uid, "email", {"from_contains": "landlord"}, created)
-    async with db_session_factory() as db:
-        conn = Connection(owner_user_id=uid, provider="google", service="gmail",
-                          token_ciphertext="x")
-        db.add(conn)
-        await db.flush()
 
-        def msg(i: int, sender: str, subject: str, ago: timedelta) -> EmailMessage:
-            return EmailMessage(owner_user_id=uid, connection_id=conn.id, gmail_id=f"m{i}",
-                                thread_id=f"t{i}", from_name=sender,
-                                from_addr="x@example.com", subject=subject,
-                                received_at=datetime.now(UTC) - ago)
+    def msg(i: int, sender: str, subject: str, ago: timedelta) -> Item:
+        return Item(gmail_id=f"m{i}", thread_id=f"t{i}", from_name=sender,
+                    from_addr="x@example.com", subject=subject, snippet="",
+                    received_at=datetime.now(UTC) - ago, label_ids=[], category="other",
+                    is_unread=True, connection_id=uid, source="gmail")
 
-        db.add_all([msg(1, "My Landlord", "Old rent note", timedelta(hours=3)),
-                    msg(2, "Newsletter", "Deals", timedelta(minutes=20)),
-                    msg(3, "My Landlord", "Boiler visit Tuesday", timedelta(minutes=10))])
-        await db.commit()
+    mailbox = [msg(1, "My Landlord", "Old rent note", timedelta(hours=3)),
+               msg(2, "Newsletter", "Deals", timedelta(minutes=20)),
+               msg(3, "My Landlord", "Boiler visit Tuesday", timedelta(minutes=10))]
+
+    async def live(_db, _user_id, since):  # noqa: ANN001, ANN202 - what the mailbox holds now
+        return sorted((m for m in mailbox if m.received_at > since), key=lambda m: m.received_at)
+
+    monkeypatch.setattr(email_service, "recent", live)  # read live, not from the database
 
     assert await _run(db_session_factory, datetime.now(UTC)) == 1
     [n] = await _notifications(db_session_factory)

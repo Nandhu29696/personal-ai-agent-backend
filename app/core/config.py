@@ -84,6 +84,12 @@ class Settings(BaseSettings):
     # A password sign-in on a device not seen before waits for a link (or code) sent by email.
     login_confirm_enabled: bool = True
     trusted_device_days: int = Field(30, ge=1, le=365)
+    # A new password account can't sign in until the emailed code is entered. Turn off only
+    # for a local setup with no mail server.
+    email_verification_required: bool = True
+    # Everyone must sign in with an authenticator-app code too (admin can change it in the app;
+    # a per-user switch overrides it). 0 off, 1 on.
+    mfa_required: int = Field(0, ge=0, le=1)
     # The website's address, for links in emails (the sign-in confirmation link).
     web_base_url: str = "http://localhost:8081"
 

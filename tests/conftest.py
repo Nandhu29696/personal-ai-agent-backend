@@ -19,6 +19,9 @@ os.environ.setdefault("AUTH_DEV_LOGIN_ENABLED", "true")
 # Most tests sign in with a password and want tokens straight away; test_login_confirm turns
 # the emailed new-device confirmation on.
 os.environ.setdefault("LOGIN_CONFIRM_ENABLED", "false")
+# Same for the emailed code a new account must enter first (test_mfa turns it on).
+os.environ.setdefault("EMAIL_VERIFICATION_REQUIRED", "false")
+os.environ.setdefault("MFA_REQUIRED", "0")
 os.environ.setdefault("JWT_SIGNING_KEY", "test-signing-key-that-is-long-enough")
 os.environ.setdefault("GOOGLE_WEB_CLIENT_ID", "test-client.apps.googleusercontent.com")
 os.environ.setdefault("GOOGLE_WEB_CLIENT_SECRET", "test-client-secret")
@@ -111,6 +114,8 @@ def _fresh_rate_limits() -> None:
     ratelimit.reset()
     from app.integrations import open_meteo  # noqa: PLC0415
     open_meteo._air_cache.clear()  # air quality is cached for 30 minutes
+    from app.email_agent import cache as email_cache  # noqa: PLC0415
+    email_cache.clear()  # mail read live is kept in memory for a few minutes
 
 
 EMPTY_FEED = b'<?xml version="1.0"?><rss version="2.0"><channel><title>x</title></channel></rss>'

@@ -2,7 +2,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,7 +27,12 @@ class CurrentUser:
     session: AuthSession
 
 
+MFA_SETUP_OPEN = ("/api/v1/auth/",)  # what a person who must set up two-step can still reach
+MFA_SETUP_EXACT = {"/api/v1/me"}
+
+
 async def get_current_user(
+    request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
     db: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
@@ -47,16 +52,23 @@ async def get_current_user(
     user = await db.get(User, user_id)
     if user is None or user.status != "active":
         raise _UNAUTHORIZED
+    if user.mfa_required and not user.mfa_enabled:
+        path = request.url.path
+        if path not in MFA_SETUP_EXACT and not path.startswith(MFA_SETUP_OPEN):
+            raise HTTPException(status.HTTP_403_FORBIDDEN,
+                                "Set up two-step sign-in to continue",
+                                headers={"X-Auth-Step": "mfa_setup"})
     return CurrentUser(user=user, session=session)
 
 
 async def get_current_user_optional(
+    request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
     db: AsyncSession = Depends(get_db),
 ) -> CurrentUser | None:
     """The signed-in user, or None when the access token is missing or no longer valid."""
     try:
-        return await get_current_user(creds, db)
+        return await get_current_user(request, creds, db)
     except HTTPException:
         return None
 

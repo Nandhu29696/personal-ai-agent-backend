@@ -1,0 +1,19 @@
+database driven
+    - no of day sync mail from inbox
+    - store
+
+additional configuation
+    - outlook
+
+
+* MFA - need to impl
+    send verification mail
+    confirmation url via login
+
+Health related records - need add additional info
+
+
+email confirmation otp went to blank, we need to indicate check with spam also
+
+
+news no need to store - if user want they can see lastest news - download option 

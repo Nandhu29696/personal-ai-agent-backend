@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
-from sqlalchemy import delete, distinct, func, or_, select, text, update
+from sqlalchemy import and_, delete, distinct, func, not_, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, require_role
@@ -43,6 +43,10 @@ class AdminUser(BaseModel):
     sign_in_methods: list[str]
     created_at: datetime
     last_login_at: datetime | None
+    email_verified: bool = False
+    mfa_enabled: bool = False  # has an authenticator app
+    mfa_override: bool | None = None  # True: required, False: exempt, None: app-wide setting
+    mfa_required: bool = False  # in effect now
 
 
 class UserPage(BaseModel):
@@ -102,6 +106,13 @@ AGENTS = ("task", "notification", "weather", "email", "news", "travel", "health"
 class RoleChange(BaseModel):
     role: str
     grant: bool
+
+
+class MfaChange(BaseModel):
+    # True: this person must use an authenticator app. False: exempt. None: follow the app-wide
+    # setting. reset=True also removes their authenticator (a lost phone).
+    override: bool | None = None
+    reset: bool = False
 
 
 class StatusChange(BaseModel):
@@ -178,7 +189,9 @@ async def _row(db: AsyncSession, user: User) -> AdminUser:
     return AdminUser(id=user.id, email=user.email, display_name=user.display_name,
                      status=user.status, roles=await roles.names_for(db, user.id),
                      sign_in_methods=sorted(set(methods)), created_at=user.created_at,
-                     last_login_at=user.last_login_at)
+                     last_login_at=user.last_login_at, email_verified=user.email_verified,
+                     mfa_enabled=user.mfa_enabled, mfa_override=user.mfa_override,
+                     mfa_required=user.mfa_required)
 
 
 async def _user_or_404(db: AsyncSession, user_id: uuid.UUID) -> User:
@@ -444,6 +457,7 @@ async def request_logs(
 @router.get("/users", response_model=UserPage)
 async def list_users(q: str | None = Query(None, max_length=100),
                      role: str | None = Query(None, max_length=32),
+                     mfa: Literal["on", "off"] | None = None,
                      limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
                      sort: Literal["created_at", "name", "last_login_at"] = "created_at",
                      order: Literal["asc", "desc"] = "desc",
@@ -457,6 +471,9 @@ async def list_users(q: str | None = Query(None, max_length=100),
         query = query.where(User.id.in_(
             select(UserRole.user_id).join(Role, Role.id == UserRole.role_id)
             .where(Role.name == role)))
+    if mfa:  # "on": an authenticator app is set up; "off": not yet
+        enrolled = and_(User.totp_enabled_at.is_not(None), User.totp_secret_enc.is_not(None))
+        query = query.where(enrolled if mfa == "on" else not_(enrolled))
     total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
     column = (func.lower(func.coalesce(User.display_name, User.email)) if sort == "name"
               else getattr(User, sort))
@@ -513,5 +530,29 @@ async def change_status(user_id: uuid.UUID, body: StatusChange,
         user.status = body.status
         db.add(AuditLog(owner_user_id=user.id, actor=f"user:{current.user.id}",
                         action=f"account.{body.status}"))
+    await db.commit()
+    return await _row(db, user)
+
+
+@router.post("/users/{user_id}/mfa", response_model=AdminUser)
+async def change_mfa(user_id: uuid.UUID, body: MfaChange,
+                     current: CurrentUser = Depends(admin_only),
+                     db: AsyncSession = Depends(get_db)) -> AdminUser:
+    """Require, exempt or follow-the-default for one person's two-step sign-in, and remove
+    their authenticator if they lost it (they set a new one up at next sign-in if required)."""
+    user = await _user_or_404(db, user_id)
+    user.mfa_override = body.override
+    db.add(AuditLog(owner_user_id=user.id, actor=f"user:{current.user.id}",
+                    action="account.mfa_override",
+                    details={"override": body.override}))
+    if body.reset and (user.mfa_enabled or user.totp_secret_enc):
+        user.totp_secret_enc = user.totp_enabled_at = user.totp_last_step = None
+        user.failed_mfa_attempts = 0
+        # Sign them out everywhere, so the lost device can't keep a session.
+        await db.execute(update(AuthSession)
+                         .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+                         .values(revoked_at=utcnow()))
+        db.add(AuditLog(owner_user_id=user.id, actor=f"user:{current.user.id}",
+                        action="account.mfa_reset"))
     await db.commit()
     return await _row(db, user)

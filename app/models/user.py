@@ -30,8 +30,31 @@ class User(Base):
     unconfirmed_delete_after: Mapped[datetime | None]
     failed_login_attempts: Mapped[int] = mapped_column(default=0, server_default=text("0"))
     locked_until: Mapped[datetime | None]
+    # Authenticator-app second step (app/auth/totp.py). The secret is stored encrypted.
+    totp_secret_enc: Mapped[str | None] = mapped_column(String(300))
+    totp_enabled_at: Mapped[datetime | None]
+    totp_last_step: Mapped[int | None]
+    # Admin's per-user switch: True = must use it, False = exempt, None = app-wide setting.
+    mfa_override: Mapped[bool | None]
+    failed_mfa_attempts: Mapped[int] = mapped_column(default=0, server_default=text("0"))
 
     profile: Mapped["Profile"] = relationship(back_populates="user", lazy="selectin")
+
+    @property
+    def mfa_enabled(self) -> bool:
+        """Has set up an authenticator app."""
+        return self.totp_enabled_at is not None and bool(self.totp_secret_enc)
+
+    @property
+    def mfa_required(self) -> bool:
+        """Must have a second step: by their own choice, an admin's switch, or the app-wide one."""
+        from app.core.config import get_settings  # noqa: PLC0415
+
+        if self.mfa_enabled:
+            return True
+        if self.mfa_override is not None:
+            return self.mfa_override
+        return bool(get_settings().mfa_required)
 
 
 class Profile(Base):
@@ -44,7 +67,7 @@ class Profile(Base):
     language: Mapped[str] = mapped_column(String(16), default="en")
     phone: Mapped[str | None] = mapped_column(String(20))
     preferences: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
-    # Days of inbox mail to fetch and keep (1-30). None: GMAIL_INITIAL_SYNC_DAYS.
+    # Days of inbox mail to show (1-30). None: GMAIL_INITIAL_SYNC_DAYS.
     email_sync_days: Mapped[int | None]
     updated_at: Mapped[datetime | None] = mapped_column(onupdate=utcnow)
 

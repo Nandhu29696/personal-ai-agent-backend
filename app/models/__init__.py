@@ -11,9 +11,7 @@ from app.models.health import (
 from app.models.integrations import Connection, OAuthState
 from app.models.phase2 import (
     ClimateWatch,
-    EmailMessage,
     EmailSyncState,
-    EmailThreadInsight,
     SavedPlace,
     WeatherAlertLog,
 )
@@ -70,9 +68,7 @@ __all__ = [
     "Connection",
     "DailyBrief",
     "Device",
-    "EmailMessage",
     "EmailSyncState",
-    "EmailThreadInsight",
     "HealthLog",
     "HealthProfile",
     "JobRun",

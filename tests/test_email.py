@@ -14,11 +14,12 @@ from sqlalchemy import func, select
 
 from app.agents.base import AutonomyLevel, ProposedAction
 from app.core.config import get_settings
+from app.email_agent import cache
 from app.email_agent.service import sync_due
 from app.email_agent.triage import categorize
 from app.integrations import gmail, google
 from app.main import app
-from app.models import EmailMessage, EmailSyncState, Notification, Task, User
+from app.models import Base, EmailSyncState, Notification, Task, User
 from app.services import approvals, llm
 from tests.test_calendar import finish
 
@@ -71,7 +72,8 @@ class FakeGmail:
         self.api_disabled = False
         self.connected_email = "alex@example.com"
         self.drafts: list[dict] = []
-        self.queries: list[str] = []  # the search each full sync asked Gmail for
+        self.queries: list[str] = []  # each search asked of Gmail
+        self.extra_ids: list[str] = []  # listed but gone by the time their headers are read
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -97,7 +99,8 @@ class FakeGmail:
             return httpx.Response(200, json={"historyId": "100"})
         if path.endswith("/messages"):
             self.queries.append(request.url.params.get("q", ""))
-            return httpx.Response(200, json={"messages": [{"id": k} for k in self.messages]})
+            ids = [*self.messages, *self.extra_ids]
+            return httpx.Response(200, json={"messages": [{"id": k} for k in ids]})
         if "/messages/" in path:
             found = self.messages.get(path.rsplit("/", 1)[1])
             return httpx.Response(200, json=found) if found else httpx.Response(404)
@@ -167,9 +170,16 @@ async def _connect_and_sync(client: AsyncClient, h: dict, db_session_factory) ->
         await sync_due(db, datetime.now(UTC))
 
 
-# ---------- sync ----------
+# ---------- reading live ----------
 
-async def test_initial_sync_stores_metadata_only(
+async def _set_last_look(db_session_factory, when: datetime) -> None:
+    async with db_session_factory() as db:
+        state = await db.scalar(select(EmailSyncState))
+        state.last_sync_at = when
+        await db.commit()
+
+
+async def test_mail_is_read_live_and_never_stored(
     client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
 ) -> None:
     h = await _login(client)
@@ -182,50 +192,57 @@ async def test_initial_sync_stores_metadata_only(
     assert overview["counts"]["needs_reply"] == 1 and overview["counts"]["bills"] == 1
     msgs = (await client.get("/api/v1/email/messages?category=needs_reply", headers=h)).json()
     assert msgs[0]["from_name"] == "Sam Lee" and msgs[0]["subject"] == "Q1 planning"
+    assert msgs[0]["source"] == "gmail"
     assert "SENT" not in str(msgs)
-    assert set(EmailMessage.__table__.columns.keys()).isdisjoint({"body", "text", "html"})
-    async with db_session_factory() as db:  # first sync never notifies
+    # No message table at all, and the one that remains holds only when a mailbox was looked at.
+    assert "email_messages" not in Base.metadata.tables
+    assert "email_thread_insights" not in Base.metadata.tables
+    assert set(EmailSyncState.__table__.columns.keys()) == {
+        "connection_id", "last_sync_at", "last_error"}
+    async with db_session_factory() as db:  # the first look never notifies
         assert await db.scalar(select(func.count()).select_from(Notification)) == 0
+
+
+async def test_a_fetch_is_reused_for_a_few_minutes(
+    client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
+) -> None:
+    h = await _login(client)
+    await _connect_and_sync(client, h, db_session_factory)
+    await client.get("/api/v1/email/messages", headers=h)
+    asked = len(fake_gmail.queries)
+    for _ in range(3):
+        await client.get("/api/v1/email/messages", headers=h)
+        await client.get("/api/v1/email/overview", headers=h)
+    assert len(fake_gmail.queries) == asked  # served from memory
+
+    await client.post("/api/v1/email/sync", headers=h)  # Check now reads the mailbox again
+    assert len(fake_gmail.queries) == asked + 1
 
 
 async def test_how_many_days_of_mail_is_a_setting(
     client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
 ) -> None:
-    fake_gmail.messages["m4"] = _meta("m4", "t4", "Shop <news@shop.example>", "Old news", "x",
-                                      days_ago=10)
     h = await _login(client)
     await _connect_and_sync(client, h, db_session_factory)
+    await client.get("/api/v1/email/messages", headers=h)
     assert "newer_than:14d" in fake_gmail.queries[-1]  # the server default
     assert (await client.get("/api/v1/email/overview", headers=h)).json()["sync_days"] == 14
 
-    async def stored() -> set[str]:
-        async with db_session_factory() as db:
-            return set((await db.scalars(select(EmailMessage.gmail_id))).all())
-    assert "m4" in await stored()
-
-    # Fewer days: older mail goes at once.
     res = await client.put("/api/v1/email/settings", headers=h, json={"sync_days": 7})
     assert res.status_code == 200 and res.json()["sync_days"] == 7
-    assert await stored() == {"m1", "m2"}
-
-    # More days: the next sync fetches the longer window afresh.
-    res = await client.put("/api/v1/email/settings", headers=h, json={"sync_days": 30})
-    assert res.json()["sync_days"] == 30
-    res = await client.post("/api/v1/email/sync", headers=h)
-    assert res.status_code == 200, res.text
-    assert "newer_than:30d" in fake_gmail.queries[-1]
-    assert await stored() == {"m1", "m2", "m4"}
+    assert "newer_than:7d" in fake_gmail.queries[-1]  # the new window is read at once
 
     for bad in (0, 31):
         res = await client.put("/api/v1/email/settings", headers=h, json={"sync_days": bad})
         assert res.status_code == 422
 
 
-async def test_reconnect_then_sync_fetches_latest_email(
+async def test_reconnect_shows_the_latest_email(
     client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
 ) -> None:
     h = await _login(client)
     await _connect_and_sync(client, h, db_session_factory)
+    await client.get("/api/v1/email/messages", headers=h)  # now cached
     fake_gmail.messages["m4"] = _meta(
         "m4", "t4", "Priya <priya@work.example>", "Latest update", "New message", days_ago=0)
 
@@ -237,53 +254,43 @@ async def test_reconnect_then_sync_fetches_latest_email(
                                 params={"state": params["state"][0], "code": "c"})
     assert "status=connected" in await finish(client, h, callback.headers["location"])
 
-    synced = await client.post("/api/v1/email/sync", headers=h)
-    assert synced.status_code == 200 and synced.json()["new_messages"] == 1
     messages = (await client.get("/api/v1/email/messages", headers=h)).json()
     assert any(message["subject"] == "Latest update" for message in messages)
 
 
-async def test_incremental_sync_notifies_new_reply_needed(
+async def test_new_mail_needing_a_reply_sends_an_alert(
     client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
 ) -> None:
     h = await _login(client)
     await _connect_and_sync(client, h, db_session_factory)
+    await _set_last_look(db_session_factory, datetime.now(UTC) - timedelta(hours=1))
     fake_gmail.messages["m4"] = _meta("m4", "t4", "Priya <priya@work.example>", "Budget",
                                       "Could you review the budget sheet?", days_ago=0)
-    fake_gmail.new_ids = ["m4"]
-    res = (await client.post("/api/v1/email/sync", headers=h)).json()
-    assert res["new_messages"] == 1 and res["counts"]["needs_reply"] == 2
+    async with db_session_factory() as db:
+        assert await sync_due(db, datetime.now(UTC)) == 1
     async with db_session_factory() as db:
         n = await db.scalar(select(Notification).where(Notification.source_agent == "email"))
         assert n.title == "Priya: Budget"
+        # Only the time was kept, and mail from before the last look doesn't alert again.
+        assert (await db.scalar(select(EmailSyncState))).last_sync_at is not None
+    await _set_last_look(db_session_factory, datetime.now(UTC) - timedelta(hours=1))
+    async with db_session_factory() as db:
+        assert await sync_due(db, datetime.now(UTC)) == 1  # m4 is still newer than the look
+    # Looked after m4 arrived: nothing new, so no alert.
+    await _set_last_look(db_session_factory, datetime.now(UTC) + timedelta(minutes=1))
+    async with db_session_factory() as db:
+        assert await sync_due(db, datetime.now(UTC) + timedelta(hours=2)) == 0
 
 
-async def test_a_message_deleted_before_its_fetched_doesnt_block_new_mail(
+async def test_a_message_deleted_after_listing_is_skipped(
     client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
 ) -> None:
     h = await _login(client)
     await _connect_and_sync(client, h, db_session_factory)
-    # Gmail listed "gone" as added, but it was deleted (spam) before we asked for it.
-    fake_gmail.messages["m4"] = _meta("m4", "t4", "Priya <priya@work.example>", "Budget",
-                                      "Could you review the budget sheet?", days_ago=0)
-    fake_gmail.new_ids = ["gone", "m4"]
-    res = (await client.post("/api/v1/email/sync", headers=h)).json()
-    assert res["new_messages"] == 1
-    overview = (await client.get("/api/v1/email/overview", headers=h)).json()
-    assert overview["last_error"] is None
-    async with db_session_factory() as db:
-        assert (await db.scalar(select(EmailSyncState))).history_id == "200"  # moved on
-
-
-async def test_expired_history_falls_back_to_full_sync(
-    client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
-) -> None:
-    h = await _login(client)
-    await _connect_and_sync(client, h, db_session_factory)
-    fake_gmail.history_expired = True
-    await client.post("/api/v1/email/sync", headers=h)
-    async with db_session_factory() as db:
-        assert await db.scalar(select(func.count()).select_from(EmailMessage)) == 2  # no dupes
+    fake_gmail.extra_ids = ["gone"]  # listed, but deleted (spam) before its headers were read
+    res = await client.post("/api/v1/email/sync", headers=h)
+    assert res.status_code == 200 and res.json()["listed"] == 2
+    assert res.json()["last_error"] is None
 
 
 async def test_revoked_gmail_needs_reconnect(
@@ -316,19 +323,23 @@ async def test_other_users_see_nothing(
 ) -> None:
     alex = await _login(client)
     await _connect_and_sync(client, alex, db_session_factory)
+    await client.get("/api/v1/email/messages", headers=alex)
     sam = await _login(client, "sam@example.com")
     assert (await client.get("/api/v1/email/messages", headers=sam)).json() == []
-    assert (await client.get("/api/v1/email/threads/t1/summary", headers=sam)).status_code == 404
+    assert (await client.get("/api/v1/email/threads/t1/summary", headers=sam)).status_code == 409
 
 
-async def test_disconnect_deletes_email_data(
+async def test_disconnect_drops_the_mail_from_memory(
     client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
 ) -> None:
     h = await _login(client)
     await _connect_and_sync(client, h, db_session_factory)
+    assert (await client.get("/api/v1/email/messages", headers=h)).json()
+    await client.get("/api/v1/email/threads/t1/summary", headers=h)
+    assert cache._boxes and cache._insights
     await client.post("/api/v1/integrations/google/gmail/disconnect", headers=h)
-    async with db_session_factory() as db:
-        assert await db.scalar(select(func.count()).select_from(EmailMessage)) == 0
+    assert not cache._boxes and not cache._insights
+    assert (await client.get("/api/v1/email/messages", headers=h)).json() == []
 
 
 # ---------- summaries, tasks, drafts ----------
@@ -427,14 +438,10 @@ async def test_model_retry_then_failure(
     fake_llm.replies = ["not json", '```json\n{"summary": ["ok"], "action_items": []}\n```']
     s = await client.get("/api/v1/email/threads/t1/summary", headers=h)
     assert s.status_code == 200 and s.json()["summary"] == ["ok"]
-    fake_gmail.messages["m1"]["threadId"] = "t1"
     fake_gmail.thread_body += " (updated)"
     fake_llm.replies = ["nope", "still nope"]
-    async with db_session_factory() as db:  # force a fresh analysis
-        from app.models import EmailThreadInsight
-        row = await db.scalar(select(EmailThreadInsight))
-        row.message_count = 99
-        await db.commit()
+    for held in cache._insights.values():  # force a fresh analysis
+        held.message_count = 99
     bad = await client.get("/api/v1/email/threads/t1/summary", headers=h)
     assert bad.status_code == 502
 
@@ -474,7 +481,7 @@ def test_the_check_interval_must_be_sensible() -> None:
             Settings(gmail_sync_interval_minutes=bad)
 
 
-async def test_a_very_long_sender_name_doesnt_freeze_the_mailbox(
+async def test_a_very_long_sender_name_doesnt_break_the_list(
     client: AsyncClient, fake_gmail: FakeGmail, db_session_factory
 ) -> None:
     h = await _login(client)
@@ -483,11 +490,11 @@ async def test_a_very_long_sender_name_doesnt_freeze_the_mailbox(
     fake_gmail.messages["m5"] = _meta("m5", "t5", spammer, "You won", "Claim now", days_ago=0)
     fake_gmail.messages["m6"] = _meta("m6", "t6", "Priya <priya@work.example>", "Budget",
                                       "Could you review the budget sheet?", days_ago=0)
-    fake_gmail.new_ids = ["m5", "m6"]
     res = await client.post("/api/v1/email/sync", headers=h)
-    assert res.status_code == 200 and res.json()["new_messages"] == 2
-    async with db_session_factory() as db:
-        assert (await db.scalar(select(EmailSyncState))).history_id == "200"
+    assert res.status_code == 200 and res.json()["listed"] == 4
+    names = [m["from_name"] for m in (await client.get("/api/v1/email/messages",
+                                                      headers=h)).json() if m["from_name"]]
+    assert max(len(n) for n in names) <= 200
 
 
 @pytest.mark.parametrize(("reason", "reconnect"), [
@@ -501,18 +508,3 @@ def test_only_a_real_permission_403_asks_to_reconnect(reason: str, reconnect: bo
     assert caught.value.reauth is reconnect
 
 
-async def test_a_huge_backlog_fetches_the_recent_mailbox_instead(
-    client: AsyncClient, fake_gmail: FakeGmail, db_session_factory, monkeypatch
-) -> None:
-    from app.email_agent import service as email_service
-    h = await _login(client)
-    await _connect_and_sync(client, h, db_session_factory)
-    monkeypatch.setattr(email_service, "MAX_INCREMENTAL", 1)
-    fake_gmail.messages["m4"] = _meta("m4", "t4", "Priya <priya@work.example>", "Budget",
-                                      "Could you review the budget sheet?", days_ago=0)
-    fake_gmail.new_ids = ["m4", "gone-1", "gone-2"]  # more than the limit
-    res = (await client.post("/api/v1/email/sync", headers=h)).json()
-    assert res["new_messages"] == 1  # m4, found by listing the recent mailbox
-    async with db_session_factory() as db:
-        state = await db.scalar(select(EmailSyncState))
-    assert state.history_id == "100"  # from the profile: a fresh start, not the history

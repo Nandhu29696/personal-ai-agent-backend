@@ -9,7 +9,7 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 
 from app.core import mailer, ratelimit
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.main import app
 from app.models import Connection, Task, User
@@ -79,12 +79,14 @@ async def test_unhandled_error_is_generic(client: AsyncClient) -> None:
         yield
 
     app.dependency_overrides[get_db] = broken
-    res = await client.get("/health/db")
+    res = await client.get("/health/db", headers={"Origin": "http://localhost:8081"})
     assert res.status_code == 500
     body = res.json()
     assert body["detail"] == "Something went wrong. Try again."
     assert body["request_id"] == res.headers["x-request-id"]
     assert "hunter2" not in res.text
+    if "http://localhost:8081" in get_settings().cors_allowed_origins:
+        assert res.headers["access-control-allow-origin"] == "http://localhost:8081"
 
 
 def test_production_settings_are_checked() -> None:

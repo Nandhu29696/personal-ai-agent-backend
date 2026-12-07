@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from app.core.config import get_settings
 from app.email_agent.service import sync_due
 from app.integrations import microsoft, outlook
-from app.models import Connection, EmailMessage, EmailSyncState, Notification
+from app.models import Connection, EmailSyncState, Notification
 from tests.test_email import FakeGmail, _connect_and_sync, _login
 
 CONV = "AAQkADAwATM0MDAAMS1+/ab==="  # Graph conversation ids can hold + / =
@@ -181,17 +181,22 @@ async def test_connect_outlook_and_sync(client: AsyncClient, fake_ms: FakeMicros
         assert await db.scalar(select(func.count()).select_from(Notification)) == 0
 
 
-async def test_later_syncs_ask_only_for_new_mail_and_notify(
+async def test_later_checks_ask_only_for_new_mail_and_notify(
     client: AsyncClient, fake_ms: FakeMicrosoft, db_session_factory
 ) -> None:
     h = await _login(client)
     await _connect_outlook(client, h, db_session_factory)
+    await client.get("/api/v1/email/messages", headers=h)  # opening the page reads the inbox
     first_filter = fake_ms.filters[-1]
+    async with db_session_factory() as db:  # the last look was an hour ago
+        state = await db.scalar(select(EmailSyncState))
+        state.last_sync_at = datetime.now(UTC) - timedelta(hours=1)
+        await db.commit()
     fake_ms.inbox.append(_graph_msg("o4", "conv-4", "Sam Lee", "sam@contoso.example",
                                     "Lunch?", "Are you free on Thursday?", hours_ago=0))
-    res = await client.post("/api/v1/email/sync", headers=h)
-    assert res.status_code == 200 and res.json()["new_messages"] == 1
-    # The second listing starts near the last sync, not the whole window.
+    async with db_session_factory() as db:
+        assert await sync_due(db, datetime.now(UTC)) == 1
+    # The check starts near the last look, not at the start of the whole window.
     later = datetime.fromisoformat(fake_ms.filters[-1].rsplit(" ", 1)[1].replace("Z", "+00:00"))
     first = datetime.fromisoformat(first_filter.rsplit(" ", 1)[1].replace("Z", "+00:00"))
     assert later - first > timedelta(days=1)
@@ -317,8 +322,6 @@ async def test_forbidden_mailbox_needs_reauth(
     res = await client.post("/api/v1/email/sync", headers=h)
     assert res.status_code == 200
     assert res.json()["status"] == "needs_reauth"
-    async with db_session_factory() as db:
-        assert await db.scalar(select(func.count()).select_from(EmailMessage)) == 2
 
 
 def test_thread_key_round_trip() -> None:

@@ -22,9 +22,10 @@ from sqlalchemy import Row, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import log
+from app.email_agent import service as email_service
 from app.health import service as health_service
 from app.integrations import open_meteo
-from app.models import EmailMessage, HealthProfile, Profile, StandingRule
+from app.models import HealthProfile, Profile, StandingRule
 from app.notifications.service import notify
 from app.services import llm
 from app.services.timeutil import day_bounds, zone
@@ -353,10 +354,7 @@ async def _run_weather(db: AsyncSession, rule: StandingRule, local: datetime,
 async def _run_email(db: AsyncSession, rule: StandingRule, now: datetime) -> int:
     p = EmailParams.model_validate(rule.params)
     since = datetime.fromisoformat(rule.state.get("last_seen") or rule.created_at.isoformat())
-    rows = (await db.scalars(
-        select(EmailMessage).where(EmailMessage.owner_user_id == rule.owner_user_id,
-                                   EmailMessage.received_at > since)
-        .order_by(EmailMessage.received_at).limit(50))).all()
+    rows = await email_service.recent(db, rule.owner_user_id, since)  # read live, not stored
     if not rows:
         return 0
     rule.state = {**rule.state, "last_seen": rows[-1].received_at.isoformat()}

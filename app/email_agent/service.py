@@ -1,25 +1,32 @@
-"""Email Agent runtime: Gmail and Outlook sync, triage, thread summaries, tasks and drafts.
+"""Email Agent runtime: Gmail and Outlook mail read live, triage, thread summaries, tasks, drafts.
+
+Mail is not stored. A page load fetches the recent inbox from the provider and keeps it in
+memory for a few minutes (email_agent.cache); nothing about a message reaches the database.
+The worker only checks for new mail that needs a reply, to send an alert, and remembers
+nothing but when it last looked.
 
 Safety: email text is untrusted. It only ever reaches the model inside <email> tags with
 an explicit rule, the model has no tools, and everything it suggests becomes a proposal
 that needs the user's approval. Personal AI Agent has no code path that sends email.
 """
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AutonomyLevel, ProposedAction
 from app.core.config import get_settings
 from app.core.logging import log
+from app.email_agent import cache
+from app.email_agent.cache import Insight, Item
 from app.email_agent.triage import CATEGORIES, categorize
 from app.integrations import gmail, outlook
 from app.integrations.connections import (
@@ -31,9 +38,7 @@ from app.integrations.errors import ProviderError
 from app.models import (
     Approval,
     Connection,
-    EmailMessage,
     EmailSyncState,
-    EmailThreadInsight,
     Profile,
     User,
 )
@@ -41,15 +46,12 @@ from app.models.base import utcnow
 from app.notifications.service import notify
 from app.services import approvals, llm
 
-RETENTION_DAYS = 30  # the most anyone can choose to keep
+RETENTION_DAYS = 30  # the most days of inbox anyone can choose to show
 MIN_SYNC_DAYS = 1
-# More new messages than this since the last sync (the worker was off for days, say): fetch
-# the recent mailbox afresh instead, which is bounded, rather than every message one by one.
-MAX_INCREMENTAL = 300
-SAVE_EVERY = 25  # new messages are saved in chunks, so a run cut short keeps its progress
-# Outlook is read by arrival time: each sync looks back this far past the last one, so mail
-# delivered late (with an earlier received time) isn't missed. Known messages are skipped.
-OUTLOOK_OVERLAP = timedelta(minutes=30)
+FETCH_LIMIT = 100  # newest messages read per mailbox
+LIST_LIMIT = 50  # shown in the list
+MAX_CACHE_SECONDS = 300  # a fetch is reused for at most this long
+CONCURRENT_LOOKUPS = 8  # Gmail needs one request per message's headers
 NAMES = {"gmail": "Gmail", "outlook": "Outlook"}
 NOT_CONNECTED = "Connect Gmail or Outlook in Settings first"
 
@@ -63,18 +65,6 @@ def mailbox_name(conn: Connection) -> str:
 
 
 # ---------- mailbox access with token refresh ----------
-
-async def _thread_connection(db: AsyncSession, user_id: uuid.UUID,
-                             thread_id: str) -> Connection:
-    """The mailbox a thread came from, if it's still usable."""
-    row = await _owned_thread(db, user_id, thread_id)
-    conn = await db.get(Connection, row.connection_id)
-    if conn is None:
-        raise EmailUnavailable(NOT_CONNECTED)
-    if conn.status != "active":
-        raise EmailUnavailable(f"Reconnect {mailbox_name(conn)} in Settings")
-    return conn
-
 
 async def _call[T](db: AsyncSession, conn: Connection, fn: Callable[[str], Awaitable[T]]) -> T:
     try:
@@ -102,193 +92,166 @@ async def _thread(db: AsyncSession, conn: Connection,
 # ---------- how much mail ----------
 
 async def sync_days(db: AsyncSession, user_id: uuid.UUID) -> int:
-    """Days of inbox mail to fetch and keep: the person's choice, or the server default."""
+    """Days of inbox mail to show: the person's choice, or the server default."""
     chosen = await db.scalar(select(Profile.email_sync_days).where(Profile.user_id == user_id))
     days = chosen or get_settings().gmail_initial_sync_days
     return max(MIN_SYNC_DAYS, min(RETENTION_DAYS, days))
 
 
 async def set_sync_days(db: AsyncSession, user_id: uuid.UUID, days: int, now: datetime) -> None:
-    """More days: the next sync fetches the longer window afresh. Fewer: older mail goes now."""
-    before = await sync_days(db, user_id)
     profile = await db.get(Profile, user_id)
     if profile is None:
         profile = Profile(user_id=user_id)
         db.add(profile)
     profile.email_sync_days = days
-    for conn in await mail_connections(db, user_id):
-        if days > before:
-            state = await db.get(EmailSyncState, conn.id)
-            if state is not None:
-                state.history_id = None  # next sync is a full one over the new window
-        elif days < before:
-            await db.execute(delete(EmailMessage).where(
-                EmailMessage.connection_id == conn.id,
-                EmailMessage.received_at < now - timedelta(days=days)))
     await db.commit()
+    for conn in await mail_connections(db, user_id):
+        cache.forget_connection(conn.id)  # the next load fetches the new window
 
 
-# ---------- sync ----------
+# ---------- reading the mailbox live ----------
 
-async def _gmail_changes(db: AsyncSession, conn: Connection, state: EmailSyncState,
-                         days: int) -> tuple[list[str], str, bool]:
-    """New Gmail message ids, the history id to store, and whether this was a full sync."""
-    full = state.history_id is None
-    if not full:
-        try:
-            ids, history_id = await _call(
-                db, conn, lambda t: gmail.history_added(t, state.history_id or ""))
-        except gmail.HistoryExpired:
-            full = True
-        else:
-            full = len(ids) > MAX_INCREMENTAL
-    if full:
-        history_id = await _call(db, conn, gmail.profile_history_id)
-        ids = await _call(db, conn, lambda t: gmail.list_message_ids(
-            t, f"newer_than:{days}d -in:chats -in:drafts -in:sent", 200))
-    return ids, history_id, full
+def cache_seconds() -> float:
+    """How long a fetch is reused: the server's check interval, but never long."""
+    return float(min(MAX_CACHE_SECONDS, max(60, get_settings().gmail_sync_interval_minutes * 60)))
 
 
-async def _outlook_changes(db: AsyncSession, conn: Connection, state: EmailSyncState,
-                           days: int, now: datetime) -> tuple[list[gmail.Meta], str, bool]:
-    """Outlook inbox messages since the last sync (or in the window), the time to store as
-    the next starting point, and whether this was a full sync."""
-    window = now - timedelta(days=days)
-    since = None
-    if state.history_id:
-        try:
-            since = max(window, datetime.fromisoformat(state.history_id) - OUTLOOK_OVERLAP)
-        except ValueError:
-            since = None
-    metas: list[gmail.Meta] = []
-    full = since is None
-    if not full:
-        metas = await _call(db, conn, lambda t: outlook.list_inbox(t, since, MAX_INCREMENTAL))
-        full = len(metas) >= MAX_INCREMENTAL  # far behind: fetch the recent mailbox afresh
-    if full:
-        metas = await _call(db, conn, lambda t: outlook.list_inbox(t, window, 200))
-    return metas, now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00"), full
+async def _gmail_items(token: str, query: str, limit: int) -> list[gmail.Meta]:
+    ids = await gmail.list_message_ids(token, query, limit)
+    gate = asyncio.Semaphore(CONCURRENT_LOOKUPS)
+
+    async def one(message_id: str) -> gmail.Meta | None:
+        async with gate:
+            return await gmail.get_metadata(token, message_id)
+
+    # A message gone since it was listed (deleted, spam removed) comes back as None.
+    return [m for m in await asyncio.gather(*(one(i) for i in ids)) if m is not None]
 
 
-async def sync(db: AsyncSession, conn: Connection, now: datetime) -> int:
-    """Fetch new message metadata. Full sync first time, then only what changed (Gmail
-    history, or Outlook arrival time). Returns the number of new messages."""
+async def _read(db: AsyncSession, conn: Connection, days: int, since: datetime | None,
+                limit: int) -> list[Item]:
+    """Recent inbox messages from the provider, newest first."""
+    connection_id, service = conn.id, conn.service
+    if service == "outlook":
+        window = since or utcnow() - timedelta(days=days)
+        metas = await _call(db, conn, lambda t: outlook.list_inbox(t, window, limit))
+    else:
+        query = (f"after:{int(since.timestamp())}" if since else f"newer_than:{days}d")
+        query += " -in:chats -in:drafts -in:sent"
+        metas = await _call(db, conn, lambda t: _gmail_items(t, query, limit))
+    items = [
+        Item(gmail_id=m.gmail_id, thread_id=m.thread_id, from_name=m.from_name,
+             from_addr=m.from_addr, subject=m.subject, snippet=m.snippet,
+             received_at=m.received_at, label_ids=m.label_ids,
+             category=categorize(m.from_addr, m.subject, m.snippet, m.label_ids),
+             is_unread="UNREAD" in m.label_ids, connection_id=connection_id, source=service)
+        for m in metas if not {"DRAFT", "SENT"} & set(m.label_ids)
+    ]
+    items.sort(key=lambda i: i.received_at, reverse=True)
+    return items[:limit]
+
+
+async def _load(db: AsyncSession, conn: Connection, days: int, force: bool) -> list[Item]:
+    """One mailbox's recent messages: the cached fetch, or a fresh one. A mailbox that can't
+    be reached shows what was last fetched (if anything) and records why."""
     connection_id, service = conn.id, conn.service  # plain values: a rollback expires conn
-    days = await sync_days(db, conn.owner_user_id)
-    state = await db.get(EmailSyncState, connection_id)
-    if state is None:
-        state = EmailSyncState(connection_id=conn.id)
-        db.add(state)
+    if not force and (held := cache.box(connection_id, days, cache_seconds())):
+        return held.items
     try:
-        listed: dict[str, gmail.Meta] = {}  # Outlook lists messages with their details
-        if service == "outlook":
-            metas, history_id, full = await _outlook_changes(db, conn, state, days, now)
-            listed = {m.gmail_id: m for m in metas}
-            ids = list(listed)
-        else:
-            ids, history_id, full = await _gmail_changes(db, conn, state, days)
-
-        known = set((await db.scalars(select(EmailMessage.gmail_id).where(
-            EmailMessage.connection_id == connection_id, EmailMessage.gmail_id.in_(ids)))).all())
-        new_needing_reply: list[EmailMessage] = []
-        inserted = 0
-        for message_id in ids:
-            if message_id in known:
-                continue
-            meta = listed.get(message_id) or (
-                None if listed else
-                await _call(db, conn, lambda t, m=message_id: gmail.get_metadata(t, m)))
-            # Gone already (deleted, or spam removed): skip it. Failing here would stop every
-            # later sync at the same message, and new mail would never arrive.
-            if meta is None or {"DRAFT", "SENT"} & set(meta.label_ids):
-                continue
-            row = EmailMessage(
-                owner_user_id=conn.owner_user_id, connection_id=connection_id,
-                gmail_id=meta.gmail_id, thread_id=meta.thread_id, from_name=meta.from_name,
-                from_addr=meta.from_addr, subject=meta.subject, snippet=meta.snippet,
-                received_at=meta.received_at, label_ids=meta.label_ids,
-                category=categorize(meta.from_addr, meta.subject, meta.snippet, meta.label_ids),
-                is_unread="UNREAD" in meta.label_ids,
-            )
-            try:
-                # Each in a savepoint: one message the database refuses is skipped, instead
-                # of failing the sync at the same message every time (a frozen mailbox).
-                async with db.begin_nested():
-                    db.add(row)
-                    await db.flush()
-            except DBAPIError as exc:
-                log.warning("email_message_skipped", error=type(exc).__name__)
-                continue
-            inserted += 1
-            if inserted % SAVE_EVERY == 0:
-                await db.commit()  # the stored ones count as known next time
-            if row.category == "needs_reply" and not full:
-                new_needing_reply.append(row)
-
-        state.history_id = history_id
-        state.last_sync_at = now
-        state.last_error = None
-        if full:
-            state.last_full_sync_at = now
-        await db.execute(delete(EmailMessage).where(
-            EmailMessage.connection_id == connection_id,
-            EmailMessage.received_at < now - timedelta(days=days)))
-        if new_needing_reply:
-            first = new_needing_reply[0]
-            title = (f"{first.from_name or first.from_addr}: {first.subject}"
-                     if len(new_needing_reply) == 1
-                     else f"{len(new_needing_reply)} new emails need a reply")
-            await notify(db, conn.owner_user_id, "email", title[:300],
-                         "Open Personal AI Agent to see a summary and draft a reply.", now)
-        await db.commit()
-        return inserted
+        items = await _read(db, conn, days, None, FETCH_LIMIT)
     except (ProviderError, httpx.HTTPError, EmailUnavailable) as exc:
-        await db.rollback()
-        state = await db.get(EmailSyncState, connection_id)
-        if state is None:
-            state = EmailSyncState(connection_id=connection_id)
-            db.add(state)
-        # Record the attempt so the worker waits a full interval before retrying.
-        state.last_error = str(exc)[:300]
-        state.last_sync_at = now
-        await db.commit()
-        log.warning("email_sync_failed", service=service, error=type(exc).__name__)
+        cache.set_error(connection_id, str(exc)[:300])
+        log.warning("email_fetch_failed", service=service, error=type(exc).__name__)
+        old = cache.stale(connection_id)
+        return old.items if old else []
+    cache.put(connection_id, items, days, utcnow())
+    return items
+
+
+async def _active(db: AsyncSession, user_id: uuid.UUID) -> list[Connection]:
+    return [c for c in await mail_connections(db, user_id) if c.status == "active"]
+
+
+async def refresh(db: AsyncSession, user_id: uuid.UUID) -> int:
+    """Fetch every connected mailbox now (the Check now button). Returns messages listed."""
+    days = await sync_days(db, user_id)
+    total = 0
+    for conn in await _active(db, user_id):
+        total += len(await _load(db, conn, days, force=True))
+    return total
+
+
+async def _everything(db: AsyncSession, user_id: uuid.UUID) -> list[Item]:
+    days = await sync_days(db, user_id)
+    out: list[Item] = []
+    for conn in await _active(db, user_id):
+        out += await _load(db, conn, days, force=False)
+    out.sort(key=lambda i: i.received_at, reverse=True)
+    return out
+
+
+# ---------- the worker: alerts for new mail needing a reply ----------
+
+async def _alert(db: AsyncSession, conn: Connection, since: datetime, now: datetime) -> int:
+    """Alert for mail that arrived since the last look and needs a reply. Returns how many."""
+    days = await sync_days(db, conn.owner_user_id)
+    owner = conn.owner_user_id
+    items = await _read(db, conn, days, since, 50)
+    fresh = [i for i in items
+             if i.category == "needs_reply" and i.is_unread and i.received_at > since]
+    if not fresh:
         return 0
-    except IntegrityError:
-        # Another sync (the worker, or a second tap) saved the same messages first.
-        await db.rollback()
-        return 0
+    first = fresh[0]
+    title = (f"{first.from_name or first.from_addr}: {first.subject}" if len(fresh) == 1
+             else f"{len(fresh)} new emails need a reply")
+    await notify(db, owner, "email", title[:300],
+                 "Open Personal AI Agent to see a summary and draft a reply.", now)
+    return len(fresh)
 
 
 async def sync_due(db: AsyncSession, now: datetime) -> int:
-    """Worker job: sync mailboxes (Gmail, Outlook) not synced in the last interval."""
+    """Worker job: look for new mail needing a reply in mailboxes not checked in the last
+    interval. Only the time of the look is stored; the first look just sets the starting point."""
     cutoff = now - timedelta(minutes=get_settings().gmail_sync_interval_minutes)
-    ids = (await db.scalars(
-        select(Connection.id)
+    rows = (await db.execute(
+        select(Connection.id, EmailSyncState.last_sync_at)
         .outerjoin(EmailSyncState, EmailSyncState.connection_id == Connection.id)
         .where(Connection.service.in_(MAIL_SERVICES), Connection.status == "active",
                (EmailSyncState.last_sync_at.is_(None)) | (EmailSyncState.last_sync_at <= cutoff))
         .order_by(EmailSyncState.last_sync_at.asc().nulls_first())
         .limit(20).with_for_update(of=Connection, skip_locked=True)
     )).all()
-    if ids:
-        # Claim them: the row locks end at the first commit below, so mark them as synced
-        # now; another worker then skips them (a full sync is decided by history_id).
+    since_by_id = dict(rows)
+    if since_by_id:
+        # Claim them: the row locks end at the first commit below, so mark them as looked at
+        # now; another worker then skips them.
         claim = pg_insert(EmailSyncState).values(
-            [{"connection_id": i, "last_sync_at": now} for i in ids])
+            [{"connection_id": i, "last_sync_at": now} for i in since_by_id])
         await db.execute(claim.on_conflict_do_update(
             index_elements=[EmailSyncState.connection_id], set_={"last_sync_at": now}))
         await db.commit()
     total = 0
-    for connection_id in ids:
+    for connection_id, since in since_by_id.items():
         # Loaded fresh each time: a rollback for an earlier mailbox expires loaded rows.
         conn = await db.get(Connection, connection_id)
         if conn is None or conn.status != "active":
             continue
         try:
-            total += await sync(db, conn, now)
+            if since is not None:
+                total += await _alert(db, conn, since, now)
+            state = await db.get(EmailSyncState, connection_id)
+            if state is not None:
+                state.last_error = None
+            await db.commit()
+        except (ProviderError, httpx.HTTPError, EmailUnavailable) as exc:
+            await db.rollback()
+            state = await db.get(EmailSyncState, connection_id)
+            if state is not None:
+                state.last_error = str(exc)[:300]
+                await db.commit()
+            log.warning("email_check_failed", service=conn.service, error=type(exc).__name__)
         except Exception:  # noqa: BLE001 - one bad mailbox must not stop the others
-            log.exception("email_sync_failed_unexpectedly")
+            log.exception("email_check_failed_unexpectedly")
             await db.rollback()
     return total
 
@@ -298,22 +261,22 @@ async def sync_due(db: AsyncSession, now: datetime) -> int:
 async def overview(db: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
     """Counts across every connected mailbox, and how each one is doing."""
     conns = await mail_connections(db, user_id)
+    days = await sync_days(db, user_id)
     counts = dict.fromkeys(CATEGORIES, 0)
-    if conns:
-        rows = (await db.execute(
-            select(EmailMessage.category, func.count()).where(
-                EmailMessage.connection_id.in_([c.id for c in conns]),
-                EmailMessage.received_at >= utcnow() - timedelta(days=7))
-            .group_by(EmailMessage.category))).all()
-        counts.update({c: n for c, n in rows})
+    week = utcnow() - timedelta(days=7)
     mailboxes = []
     for conn in conns:
+        if conn.status == "active":
+            for item in await _load(db, conn, days, force=False):
+                if item.received_at >= week:
+                    counts[item.category] = counts.get(item.category, 0) + 1
+        held = cache.stale(conn.id)
         state = await db.get(EmailSyncState, conn.id)
         mailboxes.append({
             "service": conn.service, "name": mailbox_name(conn), "status": conn.status,
             "email": conn.connected_email,
-            "last_sync_at": state.last_sync_at if state else None,
-            "last_error": state.last_error if state else None,
+            "last_sync_at": held.fetched_at if held else None,
+            "last_error": cache.error(conn.id) or (state.last_error if state else None),
         })
     active = [m for m in mailboxes if m["status"] == "active"]
     status = "active" if active else ("needs_reauth" if conns else "not_connected")
@@ -330,33 +293,58 @@ async def overview(db: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
         # The oldest check: "checked 5 min ago" must hold for every mailbox.
         "last_sync_at": None if not checked or None in checked else min(checked),
         "last_error": error,
-        "sync_days": await sync_days(db, user_id),
+        "sync_days": days,
         "mailboxes": mailboxes,
     }
 
 
 async def list_messages(db: AsyncSession, user_id: uuid.UUID,
-                        category: str | None) -> list[EmailMessage]:
-    q = select(EmailMessage).where(EmailMessage.owner_user_id == user_id)
+                        category: str | None) -> list[Item]:
+    items = await _everything(db, user_id)
     if category:
-        q = q.where(EmailMessage.category == category)
-    return list((await db.scalars(q.order_by(EmailMessage.received_at.desc()).limit(50))).all())
+        items = [i for i in items if i.category == category]
+    return items[:LIST_LIMIT]
 
 
-async def sources(db: AsyncSession, user_id: uuid.UUID) -> dict[uuid.UUID, str]:
-    """Which service (gmail, outlook) each of the person's mailbox connections is."""
-    rows = await db.execute(select(Connection.id, Connection.service).where(
-        Connection.owner_user_id == user_id, Connection.service.in_(MAIL_SERVICES)))
-    return {cid: service for cid, service in rows.all()}
+async def recent(db: AsyncSession, user_id: uuid.UUID, since: datetime) -> list[Item]:
+    """Messages received after `since` (oldest first), for standing rules. Read fresh, never
+    from the cache. A mailbox that can't be reached is skipped this time."""
+    days = await sync_days(db, user_id)
+    out: list[Item] = []
+    for conn in await _active(db, user_id):
+        try:
+            out += [i for i in await _read(db, conn, days, since, 50) if i.received_at > since]
+        except (ProviderError, httpx.HTTPError, EmailUnavailable):
+            continue  # skipped this time
+    out.sort(key=lambda i: i.received_at)
+    return out[:50]
 
 
-async def _owned_thread(db: AsyncSession, user_id: uuid.UUID, thread_id: str) -> EmailMessage:
-    row = await db.scalar(select(EmailMessage).where(
-        EmailMessage.owner_user_id == user_id, EmailMessage.thread_id == thread_id)
-        .order_by(EmailMessage.received_at.desc()).limit(1))
-    if row is None:
-        raise LookupError("Thread not found")
-    return row
+async def _find_thread(db: AsyncSession, user_id: uuid.UUID,
+                       thread_id: str) -> tuple[Connection, list[gmail.ThreadMessage]]:
+    """The mailbox a thread is in and its messages. The thread id is looked up only in this
+    person's own mailboxes, so nobody can read another person's mail by guessing one."""
+    conns = await mail_connections(db, user_id)
+    if not conns:
+        raise EmailUnavailable(NOT_CONNECTED)
+    active = [c for c in conns if c.status == "active"]
+    if not active:
+        raise EmailUnavailable(f"Reconnect {mailbox_name(conns[0])} in Settings")
+    # The mailbox that listed it recently first, so a typical open is one request.
+    active.sort(key=lambda c: not cache.thread_in_cache(c.id, thread_id))
+    for conn in active:
+        try:
+            messages = await _thread(db, conn, thread_id)
+        except (ProviderError, LookupError):
+            continue  # not this mailbox's thread (Gmail and Outlook ids differ)
+        if messages:
+            return conn, messages
+    raise LookupError("Thread not found")
+
+
+def _cached_connection(user_id: uuid.UUID, thread_id: str) -> uuid.UUID | None:
+    held = cache.insight(user_id, thread_id)
+    return held.connection_id if held else None
 
 
 # ---------- model output schemas ----------
@@ -385,14 +373,11 @@ def _thread_prompt(messages: list[gmail.ThreadMessage]) -> str:
     return "Email thread, oldest first:\n\n" + "\n\n".join(parts)
 
 
-async def summarize_thread(db: AsyncSession, user_id: uuid.UUID,
-                           thread_id: str) -> EmailThreadInsight:
-    conn = await _thread_connection(db, user_id, thread_id)
-    messages = await _thread(db, conn, thread_id)
-    cached = await db.scalar(select(EmailThreadInsight).where(
-        EmailThreadInsight.connection_id == conn.id, EmailThreadInsight.thread_id == thread_id))
-    if cached and cached.message_count == len(messages):
-        return cached
+async def summarize_thread(db: AsyncSession, user_id: uuid.UUID, thread_id: str) -> Insight:
+    held = cache.insight(user_id, thread_id)
+    conn, messages = await _find_thread(db, user_id, thread_id)
+    if held and held.message_count == len(messages):
+        return held
 
     if llm.is_configured("general"):
         analysis = await llm.complete_json(
@@ -412,25 +397,16 @@ async def summarize_thread(db: AsyncSession, user_id: uuid.UUID,
         )
         generated_by = "fallback"
 
-    insight = cached or EmailThreadInsight(owner_user_id=user_id, connection_id=conn.id,
-                                           thread_id=thread_id, message_count=0,
-                                           generated_by=generated_by)
-    insight.message_count = len(messages)
-    insight.summary = analysis.summary
-    insight.action_items = [a.model_dump() for a in analysis.action_items]
-    insight.needs_reply = analysis.needs_reply
-    insight.generated_by = generated_by
-    if cached is None:
-        db.add(insight)
-    await db.commit()
-    return insight
+    return cache.put_insight(user_id, Insight(
+        thread_id=thread_id, message_count=len(messages), summary=analysis.summary,
+        action_items=[a.model_dump() for a in analysis.action_items],
+        needs_reply=analysis.needs_reply, generated_by=generated_by, connection_id=conn.id))
 
 
 async def propose_tasks(db: AsyncSession, user_id: uuid.UUID, thread_id: str,
                         indices: list[int] | None) -> list[Approval]:
     """Each action item becomes a task.create proposal (L2). Nothing is created yet."""
-    insight = await db.scalar(select(EmailThreadInsight).where(
-        EmailThreadInsight.owner_user_id == user_id, EmailThreadInsight.thread_id == thread_id))
+    insight = cache.insight(user_id, thread_id)
     if insight is None:
         raise LookupError("Summarise the thread first")
     items = insight.action_items
@@ -449,8 +425,7 @@ async def propose_tasks(db: AsyncSession, user_id: uuid.UUID, thread_id: str,
 async def draft_reply(db: AsyncSession, user: User, thread_id: str,
                       instructions: str | None) -> dict[str, Any]:
     """A private draft for the user to edit (L1). Nothing is saved to the mailbox here."""
-    conn = await _thread_connection(db, user.id, thread_id)
-    messages = await _thread(db, conn, thread_id)
+    _, messages = await _find_thread(db, user.id, thread_id)
     if not messages:
         raise LookupError("Thread is empty")
     last = messages[-1]
@@ -488,8 +463,8 @@ class DraftPayload(BaseModel):
 
 async def propose_save_draft(db: AsyncSession, user_id: uuid.UUID,
                              draft: DraftPayload) -> Approval:
-    row = await _owned_thread(db, user_id, draft.thread_id)
-    conn = await db.get(Connection, row.connection_id)
+    conn_id = _cached_connection(user_id, draft.thread_id)
+    conn = await db.get(Connection, conn_id) if conn_id else None
     where = mailbox_name(conn) if conn else "email"
     action = ProposedAction(action_type="email.draft.save", level=AutonomyLevel.L2_ACT,
                             summary=f"Save a reply to {draft.to} in your {where} drafts",
@@ -501,7 +476,7 @@ async def _execute_save_draft(db: AsyncSession, user_id: uuid.UUID, approval_id:
                               raw: dict[str, Any]) -> dict:
     payload = DraftPayload.model_validate(raw)
     try:
-        conn = await _thread_connection(db, user_id, payload.thread_id)
+        conn, _ = await _find_thread(db, user_id, payload.thread_id)
         if conn.service == "outlook":
             # Outlook replies to the thread's latest message itself (in_reply_to is Gmail's).
             draft_id = await _call(db, conn, lambda t: outlook.create_draft(

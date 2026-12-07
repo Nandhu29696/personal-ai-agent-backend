@@ -51,7 +51,8 @@ SPECS: list[Spec] = [
          "How often Gmail and Outlook are checked for new mail, and how often an open Email "
          "page reloads.", "minutes", 1, 1440),
     Spec("gmail_initial_sync_days", "email", "Days of mail, by default",
-         "Days of inbox mail fetched and kept for people who haven't chosen their own.",
+         "Days of inbox mail shown for people who haven't chosen their own. "
+         "Mail is read live and not stored.",
          "days", 1, 30),
     Spec("news_refresh_minutes", "news", "Keep fetched news for",
          "News isn't stored: after a fetch, everyone shares it for this long.", "minutes", 1, 120),
@@ -76,6 +77,10 @@ SPECS: list[Spec] = [
     Spec("trusted_device_days", "safety", "Trust a confirmed device for",
          "After confirming a sign-in by email, that browser or phone skips it for this long.",
          "days", 1, 365),
+    Spec("mfa_required", "safety", "Require an authenticator code at sign-in",
+         "1: everyone must set up an authenticator app and enter its code to sign in (except "
+         "people an admin exempts). 0: optional; people can turn it on in Settings.",
+         "0 = off, 1 = on", 0, 1),
     Spec("notification_max_attempts", "safety", "Alert delivery attempts",
          "Tries per channel before an alert is marked failed.", "attempts", 1, 20),
     Spec("assistant_retention_days", "retention", "Keep assistant chats for",

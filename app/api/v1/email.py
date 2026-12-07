@@ -25,7 +25,7 @@ class MessageOut(BaseModel):
 
     gmail_id: str  # the provider's message id (Gmail or Outlook)
     thread_id: str
-    source: Literal["gmail", "outlook"] = "gmail"
+    source: Literal["gmail", "outlook"]
     from_name: str | None
     from_addr: str | None
     subject: str
@@ -94,9 +94,7 @@ async def messages(category: Category | None = Query(None),
                    current: CurrentUser = Depends(get_current_user),
                    db: AsyncSession = Depends(get_db)) -> list[MessageOut]:
     rows = await email.list_messages(db, current.user.id, category)
-    source = await email.sources(db, current.user.id)
-    return [MessageOut.model_validate(m).model_copy(
-        update={"source": source.get(m.connection_id, "gmail")}) for m in rows]
+    return [MessageOut.model_validate(m) for m in rows]
 
 
 class EmailSettingsIn(BaseModel):
@@ -106,7 +104,7 @@ class EmailSettingsIn(BaseModel):
 @router.put("/settings", dependencies=[Depends(user_rate_limit("email_settings", 20, 600))])
 async def update_settings(body: EmailSettingsIn, current: CurrentUser = Depends(get_current_user),
                           db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    """How many days of inbox mail to fetch and keep."""
+    """How many days of inbox mail to show."""
     await email.set_sync_days(db, current.user.id, body.sync_days, utcnow())
     return await overview(current, db)
 
@@ -114,18 +112,12 @@ async def update_settings(body: EmailSettingsIn, current: CurrentUser = Depends(
 @router.post("/sync", dependencies=[Depends(user_rate_limit("email_sync", 10, 600))])
 async def sync_now(current: CurrentUser = Depends(get_current_user),
                    db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Read the mailboxes again now, instead of reusing what was fetched a moment ago."""
     user_id = current.user.id
-    ids = [c.id for c in await mail_connections(db, user_id) if c.status == "active"]
-    if not ids:
+    if not [c for c in await mail_connections(db, user_id) if c.status == "active"]:
         raise HTTPException(status.HTTP_409_CONFLICT, email.NOT_CONNECTED)
-    # If the worker syncs a mailbox at the same moment, sync() sees the clash and returns
-    # 0 instead of failing: the other run has saved the messages.
-    new = 0
-    for connection_id in ids:
-        conn = await db.get(email.Connection, connection_id)  # fresh after a rollback
-        if conn is not None:
-            new += await email.sync(db, conn, utcnow())
-    return {"new_messages": new, **await email.overview(db, user_id)}
+    listed = await email.refresh(db, user_id)
+    return {"new_messages": 0, "listed": listed, **await email.overview(db, user_id)}
 
 
 @router.get("/threads/{thread_id}/summary", response_model=InsightOut,
