@@ -1,0 +1,237 @@
+PERSONAL AI AGENT — VPS DEPLOYMENT RUNBOOK
+=============================================
+
+Production domain:
+  https://personalai.jagoindia.in
+
+VPS:
+  Host: srv1843343
+  Backend: /var/www/personal-ai-agent-backend
+  Expo/mobile UI: /var/www/personal-ai-agent-mobile
+
+IMPORTANT CONFIGURATION
+-----------------------
+Active backend production environment:
+  /var/www/personal-ai-agent-backend/.env.production
+
+Compose file:
+  deploy/docker-compose.host.yml
+
+Use this Compose command pattern:
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production ...
+
+The Expo web build script does NOT read .env.production. It requires
+the HTTPS site URL as its first argument:
+  bash scripts/build-web.sh https://personalai.jagoindia.in
+
+Expo web build output:
+  /var/www/personal-ai-agent-mobile/dist
+
+Nginx serves the static UI. Rebuilding dist normally does not require
+an Nginx restart/reload unless the Nginx configuration changed.
+
+Backend API and Worker run in Docker Compose. PostgreSQL is installed
+on the VPS host, outside this app's Docker Compose stack.
+
+PRE-DEPLOYMENT CHECKS
+---------------------
+Inspect local changes before pulling. Do not overwrite uncommitted work.
+
+Backend:
+  cd /var/www/personal-ai-agent-backend
+  git status
+  git branch --show-current
+
+UI:
+  cd /var/www/personal-ai-agent-mobile
+  git status
+  git branch --show-current
+
+If local modifications exist, inspect and preserve them before pulling.
+Use --ff-only to avoid unintended merge commits.
+
+BACK UP THE ACTIVE BACKEND ENVIRONMENT
+--------------------------------------
+  cd /var/www/personal-ai-agent-backend
+  cp -p .env.production ".env.production.backup-$(date +%Y%m%d-%H%M%S)"
+  chmod 600 .env.production
+
+Never overwrite .env.production from a template. Do not paste full
+environment contents, passwords, API keys, OAuth secrets or tokens
+into chat.
+
+To inspect keys and whether values are present without showing values:
+  python3 - <<'PY'
+  from pathlib import Path
+  for line in Path(".env.production").read_text().splitlines():
+      line = line.strip()
+      if not line or line.startswith("#") or "=" not in line:
+          continue
+      key, value = line.split("=", 1)
+      print(f"{key.strip()}: {'CONFIGURED' if value.strip() else 'EMPTY'}")
+  PY
+
+DEPLOY EXPO WEB UI
+------------------
+  cd /var/www/personal-ai-agent-mobile
+  git status
+  git pull --ff-only origin main
+  npm ci --ignore-scripts
+  bash scripts/build-web.sh https://personalai.jagoindia.in
+  ls -lah dist
+
+The build script:
+  - requires an https:// URL argument;
+  - sets EXPO_PUBLIC_API_BASE_URL to that URL at build time;
+  - runs npx expo export --platform web;
+  - creates robots.txt and sitemap.xml;
+  - outputs the site to dist/.
+
+Do not run the script without its URL argument. Do not assume that
+editing .env.production changes EXPO_PUBLIC_API_BASE_URL in the web
+bundle. Expo embeds EXPO_PUBLIC_* values during the build.
+
+DEPLOY BACKEND
+--------------
+  cd /var/www/personal-ai-agent-backend
+  git status
+  git pull --ff-only origin main
+
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production build api worker
+
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production run --rm migrate
+
+  # Run only after migration succeeds:
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production up -d --force-recreate api worker
+
+If migration fails, stop and investigate. Do not recreate API/Worker
+until the migration issue is resolved.
+
+RESTART BACKEND WITHOUT BUILDING
+-------------------------------
+For a normal restart when environment values have not changed:
+  cd /var/www/personal-ai-agent-backend
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production restart api worker
+
+If .env.production changed, recreate containers to apply new values:
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production up -d --force-recreate api worker
+
+A plain restart does not apply changed container environment variables.
+
+VERIFY DEPLOYMENT
+-----------------
+Container status:
+  cd /var/www/personal-ai-agent-backend
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production ps
+
+Backend health:
+  curl -i https://personalai.jagoindia.in/health
+
+Expected response body:
+  {"status":"ok"}
+
+Website response:
+  curl -I https://personalai.jagoindia.in/
+
+API and Worker logs:
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production logs --tail=100 api worker
+
+UI build output:
+  ls -lah /var/www/personal-ai-agent-mobile/dist
+
+IF UI CHANGES ARE NOT VISIBLE
+-----------------------------
+1. Check latest UI commit:
+     cd /var/www/personal-ai-agent-mobile
+     git log -1 --oneline
+
+2. Rebuild with the required HTTPS URL:
+     bash scripts/build-web.sh https://personalai.jagoindia.in
+
+3. Inspect Nginx config and confirm the document root points to the
+   intended dist directory:
+     sudo nginx -T 2>/dev/null | grep -n -A25 -B5 "personalai.jagoindia.in"
+
+4. Hard-refresh the browser with Ctrl+Shift+R or test in a private window.
+
+5. If still stale, investigate browser/service-worker caching and confirm
+   Nginx is serving the intended build directory.
+
+NGINX
+-----
+Test configuration:
+  sudo nginx -t
+
+If Nginx configuration changed, reload:
+  sudo systemctl reload nginx
+
+Check status:
+  sudo systemctl status nginx --no-pager
+
+Full restart:
+  sudo systemctl restart nginx
+
+Nginx is shared by websites on this VPS. Restart/reload can affect all
+sites served by the same instance. Replacing static files in dist
+normally does not require an Nginx restart.
+
+DATABASE
+--------
+Production PostgreSQL is installed directly on the VPS, not in the
+Personal AI Agent Docker Compose stack.
+
+Database:
+  personal_ai_agent
+
+Local VPS connection:
+  Host: 127.0.0.1
+  Port: 5432
+
+Do not expose PostgreSQL publicly or restart it for routine deployments.
+
+USER ROLE NOTE
+--------------
+The inspected users table did not have a role column. Do not run:
+  UPDATE users SET role = 'admin' WHERE id = '...';
+
+Admin access may be assigned through the ADMIN_EMAILS application
+setting. Confirm the current code, target account email and verified
+status before changing access. Do not invent a database role column.
+
+SAFETY
+------
+- Do not run docker compose down or down -v for routine deployments.
+- Do not run docker system prune.
+- Do not reboot the VPS for routine deployments.
+- Do not restart PostgreSQL for routine application deployment.
+- Do not overwrite production .env files from templates.
+- Never share secrets or full environment file contents in chat.
+- Do not restart unrelated apps or alter shared Nginx config blindly.
+- Back up production configuration before editing it.
+- If a command fails, stop and inspect the error before proceeding.
+
+QUICK DEPLOY — UI ONLY
+----------------------
+  cd /var/www/personal-ai-agent-mobile
+  git status
+  git pull --ff-only origin main
+  npm ci --ignore-scripts
+  bash scripts/build-web.sh https://personalai.jagoindia.in
+  ls -lah dist
+
+QUICK DEPLOY — BACKEND ONLY
+---------------------------
+  cd /var/www/personal-ai-agent-backend
+  git status
+  git pull --ff-only origin main
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production build api worker
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production run --rm migrate
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production up -d --force-recreate api worker
+
+QUICK DEPLOY — FULL APP
+-----------------------
+1. Deploy UI using the UI-only sequence.
+2. Deploy backend using the backend-only sequence.
+3. Verify API/Worker container health.
+4. Verify https://personalai.jagoindia.in/health
+5. Hard-refresh the browser.

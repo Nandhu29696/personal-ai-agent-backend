@@ -83,6 +83,9 @@ async def _system_prompt(db: AsyncSession, user: User, ctx: ToolContext,
         "news, trips and health. Never invent the user's tasks, events, emails or numbers: if "
         "a tool doesn't give it, say you don't know. If a tool reports an error, say so "
         "plainly and suggest where in the app to fix it.",
+        "Call a tool only when the user's message asks for what it returns. Money, work, "
+        "feelings or advice are not a request for news, weather or their tasks: answer those "
+        "yourself, and offer a lookup only if it would really help.",
         "You are also a general assistant. Answer any other question the user asks, on any "
         "topic (sport, science, history, cooking, maths, coding, advice, language, anything), "
         "from your own knowledge, directly and helpfully, even when it has nothing to do "
@@ -153,8 +156,22 @@ def _has_outside_text(messages: list[dict[str, Any]]) -> bool:
                for m in messages)
 
 
+_NEWS_WORDS = re.compile(
+    r"\b(news|headlines?|stor(?:y|ies)|articles?|breaking|current events|digest|briefing|"
+    r"catch me up|politics|what(?:'s| is) (?:happening|going on) (?:in|around|with|today)|"
+    r"what(?:'s| is) going on|in the world|sports? (?:news|updates?|scores?))\b", re.I)
+
+
+def _asked_for_news(said: str, earlier_news: bool) -> bool:
+    """A model sometimes reaches for the news tool on a message that isn't about news (money
+    worries, say), which shows a news card nobody asked for. The tool runs only when the
+    message names news, or when the chat was already about news (a follow-up like "more")."""
+    return earlier_news or bool(_NEWS_WORDS.search(said))
+
+
 async def _run_tool(ctx: ToolContext, call: llm.ToolCall, offered: dict[str, Tool],
-                    said: str = "", outside_text: bool = False) -> tuple[ToolResult, bool]:
+                    said: str = "", outside_text: bool = False,
+                    earlier_news: bool = False) -> tuple[ToolResult, bool]:
     """Run one tool call. Returns the result and whether it worked.
 
     `said` is the user's latest message. Once `outside_text` is in the chat, a change must
@@ -173,6 +190,9 @@ async def _run_tool(ctx: ToolContext, call: llm.ToolCall, offered: dict[str, Too
                                   AutonomyLevel.L2_ACT)):
             return ToolResult({"error": "That needs your approval in the app; it can't be "
                                         "done from chat."}), False
+    if call.name == "get_news" and not _asked_for_news(said, earlier_news):
+        return ToolResult({"note": "The user did not ask for news. Answer their message "
+                                   "directly, without news."}), False
     try:
         args = tool.args.model_validate(json.loads(call.arguments or "{}"))
     except (ValueError, ValidationError) as exc:
@@ -231,6 +251,8 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
     history = await _history(db, conv_id)
     last_said = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
     # Small talk gets a casual answer: no tools offered, so nothing is looked up.
+    earlier_news = any(c.get("function", {}).get("name") == "get_news"
+                       for m in history for c in m.get("tool_calls") or [])
     schemas = [] if is_small_talk(last_said) else [t.schema() for t in offered.values()]
     messages = [{"role": "system", "content": await _system_prompt(db, user, ctx, offered)},
                 *history]
@@ -311,7 +333,7 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
         for call in answer.tool_calls:
             yield {"type": "tool", "id": call.id, "name": call.name, "status": "running"}
             result, ok = await _run_tool(ctx, call, offered, last_said,
-                                         _has_outside_text(messages))
+                                         _has_outside_text(messages), earlier_news)
             content = json.dumps(result.data, ensure_ascii=False, default=str)
             if result.untrusted:
                 content = llm.untrusted(DATA_TAG, content, limit=8000)

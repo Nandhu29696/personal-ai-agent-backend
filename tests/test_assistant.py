@@ -361,3 +361,16 @@ async def test_email_rule_matches_new_mail_only(client: AsyncClient, db_session_
     [n] = await _notifications(db_session_factory)
     assert n.title == "Email from My Landlord" and n.body == "Boiler visit Tuesday"
     assert await _run(db_session_factory, datetime.now(UTC)) == 0  # already seen
+
+
+def test_news_is_looked_up_only_when_the_message_is_about_news() -> None:
+    from app.assistant.engine import _asked_for_news
+
+    assert not _asked_for_news("I tried to reduce my expenses but it's not happening", False)
+    assert not _asked_for_news("I feel tired today", False)
+    assert _asked_for_news("What's the latest news?", False)
+    assert _asked_for_news("any headlines on sport", False)
+    assert _asked_for_news("what's going on in the world", False)
+    assert not _asked_for_news("my business is failing and I read a book about it", False)
+    # A follow-up in a chat that was already about news.
+    assert _asked_for_news("tell me about the second one", True)

@@ -108,6 +108,17 @@ Expo Go on a phone. To run the web app instead, stop Expo with Ctrl+C and run:
   npx expo start --web
   npx expo start --web --clear
 
+If the browser reports "EXPO_PUBLIC_API_BASE_URL must use https:// in release builds",
+it is loading a production/exported bundle instead of Expo's development bundle. Open the
+URL printed by the dev server, not a server hosting mobile\dist. If NODE_ENV is set to
+production in this PowerShell window, clear it before starting Expo:
+
+  Remove-Item Env:NODE_ENV -ErrorAction SilentlyContinue
+  npx expo start --web --clear
+
+Keep the local API URL as http://localhost:8010 for development. Production web builds must
+use an HTTPS API URL.
+
 For Android emulator access, use the emulator URL above. For a USB-connected
 Android phone, with USB debugging enabled and the device connected, run:
 

@@ -5,6 +5,7 @@ from app.api.v1 import (
     admin_settings,
     admin_usage,
     agents,
+    announcements,
     approvals,
     assistant,
     auth,
@@ -23,6 +24,7 @@ from app.api.v1 import (
 router = APIRouter(prefix="/api/v1")
 router.include_router(auth.router)
 router.include_router(me.router)
+router.include_router(announcements.router)
 router.include_router(agents.router)
 router.include_router(tasks.router)
 router.include_router(approvals.router)
