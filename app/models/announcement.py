@@ -20,3 +20,14 @@ class Announcement(Base):
         ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     expires_at: Mapped[datetime | None] = mapped_column(index=True)
+
+
+class AnnouncementSeen(Base):
+    """One person having been shown one announcement (so admins can see who read it)."""
+    __tablename__ = "announcement_seen"
+
+    announcement_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("announcements.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True)
+    seen_at: Mapped[datetime] = mapped_column(default=utcnow)

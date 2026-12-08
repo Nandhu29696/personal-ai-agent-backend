@@ -18,7 +18,7 @@ Compose file:
   deploy/docker-compose.host.yml
 
 Use this Compose command pattern:
-  docker compose -f deploy/docker-compose.host.yml --env-file .env.production ...
+  docker compose -f deploy/docker-compose.host.yml --env-file .env.production
 
 The Expo web build script does NOT read .env.production. It requires
 the HTTPS site URL as its first argument:

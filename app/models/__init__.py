@@ -1,4 +1,4 @@
-from app.models.announcement import Announcement
+from app.models.announcement import Announcement, AnnouncementSeen
 from app.models.base import Base
 from app.models.conversation import AssistantMessage, Conversation
 from app.models.health import (
@@ -53,6 +53,7 @@ from app.models.user import (
 
 __all__ = [
     "Announcement",
+    "AnnouncementSeen",
     "AssistantMessage",
     "Conversation",
     "ApiUsage",

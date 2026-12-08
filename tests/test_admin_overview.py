@@ -67,3 +67,37 @@ async def test_seed_load_and_reset(client: AsyncClient, db_session_factory, monk
         assert await db.scalar(select(func.count()).select_from(AuditLog).where(sample)) == 0
     body = (await client.get("/api/v1/admin/overview", headers=headers)).json()
     assert body["users"] == 1 and body["approvals_pending"] == 0
+
+
+async def test_health_reports_the_model_server_and_approvals(
+        client: AsyncClient, db_session_factory, monkeypatch) -> None:
+    from datetime import timedelta
+
+    from app.core.config import get_settings
+    from app.models import ApiUsage, Approval, User
+    from app.models.base import utcnow
+
+    headers = await _admin(client, db_session_factory)
+
+    def health(body: dict) -> dict[str, dict]:
+        return {h["name"]: h for h in body["health"]}
+
+    first = health((await client.get("/api/v1/admin/overview", headers=headers)).json())
+    assert first["AI model"]["state"] == "off" and first["Approvals"]["state"] == "ok"
+
+    monkeypatch.setattr(get_settings(), "llm_base_url", "http://model.test/v1")
+    async with db_session_factory() as db:
+        owner = (await db.scalars(select(User))).first()
+        for ok, ms in ((True, 40_000), (True, 50_000), (False, 1_000)):
+            db.add(ApiUsage(agent="assistant", service="llm", ok=ok, latency_ms=ms))
+        db.add(Approval(owner_user_id=owner.id, agent="task", action_type="task.create",
+                        status="executing", payload={}, payload_hash="x" * 64, level="L1",
+                        summary="Add a task",
+                        decided_at=utcnow() - timedelta(minutes=9),
+                        expires_at=utcnow() + timedelta(days=1)))
+        await db.commit()
+    body = health((await client.get("/api/v1/admin/overview", headers=headers)).json())
+    assert body["AI model"]["state"] == "warn"
+    detail = body["AI model"]["detail"]
+    assert "1 of 3 calls failed" in detail and "slow" in detail
+    assert body["Approvals"]["state"] == "warn" and "1 stuck" in body["Approvals"]["detail"]

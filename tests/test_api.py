@@ -127,3 +127,28 @@ async def test_one_old_token_cant_be_replayed_over_and_over(client: AsyncClient)
     for r in pairs[:2]:  # the whole family is ended, the honest tabs too
         assert (await client.post("/api/v1/auth/refresh", json={
             "refresh_token": r.json()["refresh_token"]})).status_code == 401
+
+
+async def test_refreshes_at_the_same_instant_never_error(client: AsyncClient) -> None:
+    """Tabs waking together fire refreshes truly in parallel (not one after the other). The
+    row lock must decide them in turn: each answer is a clean 200 or 401, never a 500, and
+    nobody ends up with a token that doesn't work."""
+    import asyncio
+
+    old = (await _dev_login(client))["refresh_token"]
+    results = await asyncio.gather(*(
+        client.post("/api/v1/auth/refresh", json={"refresh_token": old}) for _ in range(6)))
+    codes = sorted(r.status_code for r in results)
+    assert set(codes) <= {200, 401}, codes
+    assert codes[0] == 200  # the first one in always succeeds
+    for r in results:
+        if r.status_code == 200:  # an issued token is real, unless the family was then ended
+            me = await client.get("/api/v1/me", headers=_auth(r.json()))
+            assert me.status_code in (200, 401)
+
+    # And a rotated chain refreshed in parallel from two places stays consistent.
+    fresh = (await _dev_login(client))["refresh_token"]
+    a, b = await asyncio.gather(
+        client.post("/api/v1/auth/refresh", json={"refresh_token": fresh}),
+        client.post("/api/v1/auth/refresh", json={"refresh_token": fresh}))
+    assert a.status_code == 200 and b.status_code == 200

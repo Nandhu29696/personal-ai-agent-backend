@@ -14,6 +14,7 @@ from app.auth import roles
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import (
+    ApiUsage,
     Approval,
     AuditLog,
     AuthSession,
@@ -222,6 +223,47 @@ async def _channel_failures(db: AsyncSession, channel: str, since: datetime) -> 
         )) or 0
 
 
+SLOW_MODEL_MS = 30_000  # a model answer slower than this on average is worth a look
+STUCK_APPROVAL = timedelta(minutes=5)  # "executing" this long means it was cut off
+
+
+async def _model_health(db: AsyncSession, since: datetime) -> HealthItem:
+    """The AI model server, from what the last day of calls to it did (nothing is sent to it)."""
+    if not get_settings().llm_base_url:
+        return HealthItem(name="AI model", state="off", detail="Not set up")
+    calls, failed, avg_ms = (await db.execute(
+        select(func.count(), func.count().filter(ApiUsage.ok.is_(False)),
+               func.avg(ApiUsage.latency_ms))
+        .where(ApiUsage.service == "llm", ApiUsage.occurred_at >= since))).one()
+    if not calls:
+        return HealthItem(name="AI model", state="ok", detail="No calls today")
+    avg_s = round((avg_ms or 0) / 1000)
+    problems = []
+    if failed:
+        problems.append(f"{failed} of {calls} calls failed")
+    if (avg_ms or 0) >= SLOW_MODEL_MS:
+        problems.append(f"slow, {avg_s} s on average")
+    if problems:
+        return HealthItem(name="AI model", state="warn", detail=", ".join(problems) + " today")
+    return HealthItem(name="AI model", state="ok",
+                      detail=f"{calls} calls today, {avg_s} s on average")
+
+
+async def _approvals_health(db: AsyncSession, now: datetime, since: datetime) -> HealthItem:
+    """Actions waiting for an OK, ones cut off mid-way, and ones that failed today."""
+    waiting = await db.scalar(select(func.count()).select_from(Approval)
+                              .where(Approval.status == "proposed")) or 0
+    stuck = await db.scalar(select(func.count()).select_from(Approval).where(
+        Approval.status == "executing", Approval.decided_at < now - STUCK_APPROVAL)) or 0
+    failed = await db.scalar(select(func.count()).select_from(Approval).where(
+        Approval.status == "failed", Approval.decided_at >= since)) or 0
+    if stuck or failed:
+        parts = ([f"{stuck} stuck"] if stuck else []) + (
+            [f"{failed} failed today"] if failed else [])
+        return HealthItem(name="Approvals", state="warn", detail=", ".join(parts))
+    return HealthItem(name="Approvals", state="ok", detail=f"{waiting} waiting for an OK")
+
+
 async def _health(db: AsyncSession, now: datetime) -> list[HealthItem]:
     items = [HealthItem(name="API", state="ok", detail="Responding")]
     version = None
@@ -252,6 +294,9 @@ async def _health(db: AsyncSession, now: datetime) -> list[HealthItem]:
         items.append(HealthItem(name=label, state="warn" if failed else "ok",
                                 detail=f"{failed} failed today" if failed else "OK"))
 
+    items.append(await _model_health(db, day_ago))
+    items.append(await _approvals_health(db, now, day_ago))
+
     settings = get_settings()
     if settings.whatsapp_access_token and settings.whatsapp_phone_number_id:
         failed = await _channel_failures(db, "whatsapp", day_ago)
@@ -275,7 +320,7 @@ async def overview(_: CurrentUser = Depends(admin_only),
 
     # Distinct people signing in per day, from the audit log, for the last 14 days.
     first_day = (now - timedelta(days=13)).date()
-    day = func.date(AuditLog.created_at)
+    day = func.date(func.timezone("UTC", AuditLog.created_at))  # UTC days, whatever the DB zone is
     rows = (await db.execute(
         select(day, func.count(distinct(AuditLog.owner_user_id)))
         .where(AuditLog.action == "auth.sign_in", day >= first_day)

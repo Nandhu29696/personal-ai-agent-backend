@@ -52,3 +52,35 @@ async def test_admins_post_announcements_and_everyone_reads_the_running_ones(
     assert (await client.get("/api/v1/announcements", headers=_h(member))).json() == []
     assert (await client.delete(f"/api/v1/admin/announcements/{item['id']}",
                                 headers=_h(admin))).status_code == 404
+
+
+async def test_admins_see_who_has_been_shown_an_announcement(
+        client: AsyncClient, db_session_factory) -> None:
+    member = await _signed_in(client, "reader@example.org")
+    await _signed_in(client, "other@example.org")  # never opens the app
+    admin = await _signed_in(client, "chief@example.org")
+    async with db_session_factory() as db:
+        user = await db.scalar(select(User).where(User.email == "chief@example.org"))
+        await roles.grant(db, user, roles.ADMIN, None)
+        await db.commit()
+    item = (await client.post("/api/v1/admin/announcements", headers=_h(admin), json={
+        "title": "Hello", "message": "A short note.", "days": 3})).json()
+
+    before = (await client.get("/api/v1/admin/announcements", headers=_h(admin))).json()[0]
+    assert before["seen_count"] == 0 and before["audience"] == 3
+
+    for _ in range(2):  # saying it twice counts once
+        res = await client.post(f"/api/v1/announcements/{item['id']}/seen", headers=_h(member))
+        assert res.status_code == 204
+    missing = await client.post(
+        "/api/v1/announcements/00000000-0000-0000-0000-000000000000/seen", headers=_h(member))
+    assert missing.status_code == 404
+
+    after = (await client.get("/api/v1/admin/announcements", headers=_h(admin))).json()[0]
+    assert after["seen_count"] == 1
+    who = (await client.get(f"/api/v1/admin/announcements/{item['id']}/readers",
+                            headers=_h(admin))).json()
+    assert [r["email"] for r in who["seen"]] == ["reader@example.org"] and who["not_seen"] == 2
+    # Members can't read who saw it.
+    assert (await client.get(f"/api/v1/admin/announcements/{item['id']}/readers",
+                             headers=_h(member))).status_code == 403

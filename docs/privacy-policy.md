@@ -18,11 +18,14 @@ Personal AI Agent is a personal assistant app run by [operator name and address]
 | Trips you plan: destination, dates, travellers, interests, notes | The Travel Agent | Until you delete the trip or your account |
 | News topics, keywords and muted words | Picking your news | Until you change them |
 | Alert settings, push notification token of your phone, and, if you turn on WhatsApp, your phone number | Sending you alerts on the channels you choose | Until you turn the channel off or delete your account |
-| If you connect Gmail or Outlook: the sender, subject, date, labels and a short snippet of recent messages, and summaries Personal AI Agent writes | Sorting and summarising your email | The number of days you choose (3, 7, 14 or 30; 14 unless you change it), or until you disconnect that mailbox |
+| If you connect Gmail or Outlook: nothing from your mail is saved in our database. Recent message headers (sender, subject, date, labels) and a short snippet are fetched live when you open Email and held only in the server's memory for a few minutes; message bodies are read to summarise a thread and are not kept. Summaries are also memory only (reused for up to an hour). We keep only the time of the last check and any error | Sorting and summarising your email | Minutes in memory; cleared on restart or when you disconnect that mailbox |
+| Your chat with the assistant (your messages, its answers and the actions it took) | Showing your conversation and letting the assistant remember context | Until you delete the conversation or your account |
+| Health entries you add (medicines, appointments, logs, medical profile). Free text is encrypted with AES-256-GCM | The Health Agent and its reminders | Until you delete them or your account |
+| Announcements you have seen (kept on your device) | Not showing the same notice twice | Until you sign out or clear the app's storage |
 | If you connect Google Calendar, Gmail or Outlook: access tokens, encrypted with AES-256-GCM | Reading your calendar and email on your behalf | Until you disconnect, which deletes them (and revokes access at Google) |
 | A log of security-relevant events (for example "password changed") | Protecting your account | Until you delete your account |
 
-Personal AI Agent never stores the full body of your emails, never sends email, never books travel and never makes payments.
+Personal AI Agent never stores your emails (neither bodies nor message lists), never sends email, never books travel and never makes payments.
 
 ## Who we share data with
 
@@ -30,11 +33,11 @@ We do not sell your data or use it for advertising. We share only what each serv
 
 - **Google**: sign-in, and Calendar and Gmail if you connect them.
 - **Microsoft**: Outlook mail, if you connect it (Microsoft Graph).
-- **Open-Meteo**: the coordinates of your saved places and trips, to get forecasts.
+- **Open-Meteo and Nominatim (OpenStreetMap)**: the coordinates of your saved places and trips, to get forecasts and place names. If you allow your device location on the Weather page, those coordinates are used the same way.
 - **Expo and Google Firebase / Apple Push Notification service**: your push token and the text of each alert, to deliver push notifications.
 - **Meta (WhatsApp Cloud API)**, only if you turn on WhatsApp: your phone number and alert text.
 - **Our email provider** [name]: your email address and alert or export emails.
-- **Our AI model provider** [name], only if we have enabled one: the text needed for a task, such as email subjects and snippets or your trip details. We use it only to produce your summaries and plans. [State whether the provider keeps or trains on this data.]
+- **Our AI model provider** [name], only if we have enabled one: the text needed for a task, such as your chat messages, email subjects and snippets or your trip details. We use it only to produce your summaries and plans. [State whether the provider keeps or trains on this data.]
 - **Our hosting provider** [name], where the database runs.
 
 News stories come from public RSS feeds. Fetching them shares nothing about you. News isn't stored: it is fetched when you read it and kept in memory for a few minutes.

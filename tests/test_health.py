@@ -43,8 +43,8 @@ async def test_logging_and_today(client: AsyncClient) -> None:
         {"kind": "water", "amount": 250},
         {"kind": "exercise", "amount": 20, "note": "Walk"},
         {"kind": "meal", "meal_slot": "breakfast", "note": "Oats", "amount": 420},
-        {"kind": "sleep", "sleep_start": (now - timedelta(hours=7)).isoformat(),
-         "logged_at": (now - timedelta(minutes=20)).isoformat(), "quality": 2},
+        {"kind": "sleep", "sleep_start": (now - timedelta(minutes=400)).isoformat(),
+         "logged_at": now.isoformat(), "quality": 2},  # woke "now": always today
     ):
         res = await client.post("/api/v1/health/logs", headers=h, json=body)
         assert res.status_code == 201, res.text
