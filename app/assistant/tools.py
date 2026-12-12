@@ -21,17 +21,18 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AutonomyLevel
 from app.assistant import brief as brief_service
+from app.documents import service as documents
 from app.email_agent import service as email_service
 from app.health import service as health_service
 from app.health.secure import seal
 from app.integrations import connections as integrations
 from app.integrations import open_meteo
-from app.models import Approval, HealthLog, HealthProfile, Task, Trip
+from app.models import Approval, Document, HealthLog, HealthProfile, Task, Trip
 from app.news import service as news_service
 from app.news.feeds import TOPICS as NEWS_TOPICS
 from app.services import tasks as task_service
@@ -268,6 +269,41 @@ async def get_trips(ctx: ToolContext, _a: NoArgs) -> ToolResult:
                       {"kind": "trips", "items": [{k: i[k] for k in ("id", "destination",
                                                                       "start", "end")}
                                                   for i in items]})
+
+
+# --- The user's own documents -----------------------------------------------------------
+
+class SearchDocsArgs(BaseModel):
+    question: str = Field(description="What to look for, in the user's own words")
+    category: Literal["health", "travel", "personal", "other"] | None = Field(
+        None, description="Only this kind of document, if the question makes it clear")
+
+
+async def _has_documents(ctx: ToolContext) -> bool:
+    """Offered whenever the user has a readable-text document, so the assistant can also say
+    when the settings keep it from reading them."""
+    return bool(await ctx.db.scalar(select(func.count()).select_from(Document).where(
+        Document.owner_user_id == ctx.user_id, Document.status == "ready")))
+
+
+async def search_documents(ctx: ToolContext, a: SearchDocsArgs) -> ToolResult:
+    passages = await documents.find(ctx.db, ctx.user_id, a.question, a.category)
+    if not passages:
+        data: dict[str, Any] = {"found": False, "note": (
+            "No passage in the user's documents matches this. Say you couldn't find it in "
+            "their documents; don't guess.")}
+        hidden = await documents.blocked_count(ctx.db, ctx.user_id)
+        if hidden:
+            data["note"] += (f" {hidden} of their documents are set to stay private from the "
+                             "assistant; they can allow a kind under Documents > Assistant "
+                             "access.")
+        return ToolResult(data, None, untrusted=True)
+    seen: dict[str, dict[str, Any]] = {}
+    for p in passages:
+        seen.setdefault(str(p.document_id), {"id": str(p.document_id), "title": p.title,
+                                             "page": p.page})
+    return ToolResult({"found": True, "passages": [p.as_dict() for p in passages]},
+                      {"kind": "documents", "items": list(seen.values())}, untrusted=True)
 
 
 # --- Health (only with AI opted in) ----------------------------------------------------------
@@ -540,6 +576,10 @@ TOOLS: list[Tool] = [
     Tool("get_health_today", "Today's water, exercise, sleep and steps against the user's "
          "goals. General wellness only.", "health", NoArgs, get_health_today,
          available=_health_ai_allowed),
+    Tool("search_documents", "Search the documents the user uploaded (lab and health "
+         "reports, flight and hotel bookings, invoices, personal papers) for the passages that "
+         "answer a question. Use it for questions about their own documents.", "assistant",
+         SearchDocsArgs, search_documents, available=_has_documents),
     Tool("get_pending_approvals", "Actions waiting for the user to approve.", "assistant",
          NoArgs, get_pending_approvals),
     Tool("log_health", "Log something the user did today: water drunk, exercise, steps, "

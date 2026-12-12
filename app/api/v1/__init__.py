@@ -10,6 +10,7 @@ from app.api.v1 import (
     assistant,
     auth,
     chat,
+    documents,
     email,
     health,
     integrations,
@@ -25,6 +26,7 @@ router = APIRouter(prefix="/api/v1")
 router.include_router(auth.router)
 router.include_router(me.router)
 router.include_router(announcements.router)
+router.include_router(documents.router)
 router.include_router(agents.router)
 router.include_router(tasks.router)
 router.include_router(approvals.router)

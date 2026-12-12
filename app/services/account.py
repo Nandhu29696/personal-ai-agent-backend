@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.logging import log
 from app.core.mailer import send_email
+from app.documents import secure as doc_secure
 from app.health.secure import unseal
 from app.integrations import connections
 from app.models import Base, Connection, User
@@ -31,7 +32,8 @@ _SECRET_MARKERS = ("hash", "token", "secret", "verifier", "cipher", "password")
 _SECRET_COLUMNS = {"p256dh", "auth", "endpoint"}
 _OWNER_COLUMNS = ("owner_user_id", "user_id")
 # Server bookkeeping isn't the user's data.
-_SKIP_TABLES = {"job_runs", "alembic_version"}
+# Document text pieces are a search index of the files, which stay in Documents.
+_SKIP_TABLES = {"job_runs", "alembic_version", "document_chunks"}
 
 
 def _is_secret(column: str) -> bool:
@@ -57,14 +59,15 @@ def _user_tables() -> list[tuple[Table, str]]:
     return found
 
 
-def _row(row: Any, owner_id: uuid.UUID) -> dict[str, Any]:
-    """One exported row. Encrypted health text (`*_enc`) is decrypted for its owner."""
+def _row(row: Any, owner_id: uuid.UUID, table: str = "") -> dict[str, Any]:
+    """One exported row. Encrypted text (`*_enc`) is decrypted for its owner."""
+    open_ = doc_secure.unseal if table == "documents" else unseal
     out: dict[str, Any] = {}
     for key, value in row.items():
         if _is_secret(key):
             continue
         if key.endswith("_enc"):
-            out[key.removesuffix("_enc")] = unseal(value, owner_id)
+            out[key.removesuffix("_enc")] = open_(value, owner_id)
         else:
             out[key] = _plain(value)
     return out
@@ -78,7 +81,7 @@ async def export_data(db: AsyncSession, user: User) -> dict[str, Any]:
     }
     for table, owner in _user_tables():
         rows = (await db.execute(select(table).where(table.c[owner] == user.id))).mappings()
-        data[table.name] = [_row(row, user.id) for row in rows]
+        data[table.name] = [_row(row, user.id, table.name) for row in rows]
     data["note"] = ("Secrets such as password hashes, sign-in tokens and Google tokens are "
                     "not included. News isn't stored, so only your news preferences and the "
                     "days a digest was sent are listed.")

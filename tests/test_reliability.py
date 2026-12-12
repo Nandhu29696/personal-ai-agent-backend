@@ -371,7 +371,8 @@ async def test_every_medicine_is_planned_past_one_page(db_session_factory,
         user = await _user(db)
         for i in range(5):
             db.add(Medication(owner_user_id=user.id, name_enc=seal(f"Med {i}", user.id),
-                              times=["20:00"], start_date=NOW.date()))
+                              times=["20:00"], start_date=NOW.date(),
+                              created_at=NOW - timedelta(days=1)))
         await db.commit()
     async with db_session_factory() as db:
         await health._plan(db, NOW)

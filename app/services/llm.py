@@ -139,6 +139,9 @@ class ToolCall:
     id: str
     name: str
     arguments: str  # JSON text, as the model wrote it
+    # Extra data the provider attached to the call. Gemini 3 sends a "thought signature" here
+    # that must be handed back with the call on the next request, or it answers 400.
+    extra: dict[str, Any] | None = None
 
 
 @dataclass
@@ -186,6 +189,26 @@ def _inline_tool_calls(text: str, names: set[str]) -> list[ToolCall]:
     return calls
 
 
+# What Gemini accepts in place of a real signature, for tool calls it didn't make itself
+# (an earlier model's, or ones saved before signatures were kept).
+_NO_SIGNATURE = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+
+
+def _for_provider(messages: list[dict[str, Any]], base_url: str) -> list[dict[str, Any]]:
+    """The messages as this provider wants them. Gemini needs a thought signature on the tool
+    calls in the history; the rest need nothing changed."""
+    if "googleapis.com" not in base_url:
+        return messages
+    out = []
+    for m in messages:
+        calls = m.get("tool_calls")
+        if (m.get("role") == "assistant" and calls
+                and not any(c.get("extra_content") for c in calls)):
+            m = {**m, "tool_calls": [{**c, "extra_content": _NO_SIGNATURE} for c in calls]}
+        out.append(m)
+    return out
+
+
 async def chat_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
                       agent: str | None = None) -> AsyncIterator[str | ChatReply]:
     """One model call with tools. Yields pieces of the reply text as they arrive, then the
@@ -197,8 +220,9 @@ async def chat_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]
     headers = {"Content-Type": "application/json"}
     if s.llm_api_key:
         headers["Authorization"] = f"Bearer {s.llm_api_key}"
-    body: dict[str, Any] = {"model": model, "messages": messages, "temperature": 0.3,
-                            "stream": True, "stream_options": {"include_usage": True}}
+    body: dict[str, Any] = {"model": model, "messages": _for_provider(messages, s.llm_base_url),
+                            "temperature": 0.3, "stream": True,
+                            "stream_options": {"include_usage": True}}
     if tools:
         body["tools"] = tools
     names = {t["function"]["name"] for t in tools}
@@ -230,6 +254,8 @@ async def chat_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]
                                                     {"id": "", "name": "", "arguments": ""})
                             fn = tc.get("function") or {}
                             slot["id"] = tc.get("id") or slot["id"]
+                            if isinstance(tc.get("extra_content"), dict):
+                                slot["extra"] = tc["extra_content"]
                             slot["name"] += fn.get("name") or ""
                             args = fn.get("arguments")
                             slot["arguments"] += (args if isinstance(args, str)
@@ -258,7 +284,7 @@ async def chat_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]
                        completion_tokens=tokens.get("completion_tokens"))
 
     found = [ToolCall(c["id"] or f"call_{uuid.uuid4().hex[:12]}", c["name"],
-                      c["arguments"] or "{}") for _, c in sorted(calls.items())]
+                      c["arguments"] or "{}", c.get("extra")) for _, c in sorted(calls.items())]
     if not found and held and text.strip():
         found = _inline_tool_calls(text, names)
         if not found:

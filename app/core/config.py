@@ -222,11 +222,19 @@ class Settings(BaseSettings):
 
     # Model gateway: any OpenAI-compatible Chat Completions API (OpenAI, Ollama, LiteLLM…).
     # Leave LLM_BASE_URL empty to run without a model (rule-based fallbacks).
+    # Reading text out of scanned pages and photos uses Tesseract, run on this server. Empty:
+    # found on PATH. Without it scanned files are kept but can't be searched.
+    tesseract_cmd: str = ""
+    ocr_languages: str = "eng"  # Tesseract language codes, joined with "+" (for example eng+hin)
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model_fast: str = ""
     llm_model_general: str = ""
     llm_timeout_seconds: int = 45
+    # OpenAI-compatible embeddings endpoint, used by document search. Empty disables vector
+    # search; keyword search remains available.
+    llm_embedding_model: str = ""
+    llm_embedding_dimensions: int = Field(768, ge=768, le=768)
     # The chat assistant calls tools, which needs a capable model. Empty: the general model.
     llm_model_assistant: str = ""
     # How long a chat reply may take to start. Local models can need most of a minute to read

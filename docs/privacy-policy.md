@@ -21,6 +21,7 @@ Personal AI Agent is a personal assistant app run by [operator name and address]
 | If you connect Gmail or Outlook: nothing from your mail is saved in our database. Recent message headers (sender, subject, date, labels) and a short snippet are fetched live when you open Email and held only in the server's memory for a few minutes; message bodies are read to summarise a thread and are not kept. Summaries are also memory only (reused for up to an hour). We keep only the time of the last check and any error | Sorting and summarising your email | Minutes in memory; cleared on restart or when you disconnect that mailbox |
 | Your chat with the assistant (your messages, its answers and the actions it took) | Showing your conversation and letting the assistant remember context | Until you delete the conversation or your account |
 | Health entries you add (medicines, appointments, logs, medical profile). Free text is encrypted with AES-256-GCM | The Health Agent and its reminders | Until you delete them or your account |
+| Documents you upload (reports, bookings, papers, scans and photos): the file, its title and name, and its extracted text are encrypted with AES-256-GCM. Text in scans and photos is read by a program on our own server; the picture is not sent to any outside service. When you ask the assistant a question, short passages from your documents are sent to the AI model only if you have allowed that kind of document (health papers are off by default; you can change this at any time in Documents) | Keeping your papers in one place and letting the assistant answer from them | Until you delete the document or your account |
 | Announcements you have seen (kept on your device) | Not showing the same notice twice | Until you sign out or clear the app's storage |
 | If you connect Google Calendar, Gmail or Outlook: access tokens, encrypted with AES-256-GCM | Reading your calendar and email on your behalf | Until you disconnect, which deletes them (and revokes access at Google) |
 | A log of security-relevant events (for example "password changed") | Protecting your account | Until you delete your account |
@@ -37,7 +38,7 @@ We do not sell your data or use it for advertising. We share only what each serv
 - **Expo and Google Firebase / Apple Push Notification service**: your push token and the text of each alert, to deliver push notifications.
 - **Meta (WhatsApp Cloud API)**, only if you turn on WhatsApp: your phone number and alert text.
 - **Our email provider** [name]: your email address and alert or export emails.
-- **Our AI model provider** [name], only if we have enabled one: the text needed for a task, such as your chat messages, email subjects and snippets or your trip details. We use it only to produce your summaries and plans. [State whether the provider keeps or trains on this data.]
+- **Our AI model provider, Google (Gemini)**, only while we have it enabled: the text needed for a task, such as your chat messages, email subjects and snippets or your trip details. We use it only to produce your summaries and plans. [State whether the provider keeps or trains on this data.]
 - **Our hosting provider** [name], where the database runs.
 
 News stories come from public RSS feeds. Fetching them shares nothing about you. News isn't stored: it is fetched when you read it and kept in memory for a few minutes.

@@ -1,6 +1,7 @@
 from app.models.announcement import Announcement, AnnouncementSeen
 from app.models.base import Base
 from app.models.conversation import AssistantMessage, Conversation
+from app.models.documents import Document, DocumentChunk, DocumentFile, DocumentSettings
 from app.models.health import (
     Appointment,
     HealthLog,
@@ -54,6 +55,10 @@ from app.models.user import (
 __all__ = [
     "Announcement",
     "AnnouncementSeen",
+    "Document",
+    "DocumentChunk",
+    "DocumentFile",
+    "DocumentSettings",
     "AssistantMessage",
     "Conversation",
     "ApiUsage",

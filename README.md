@@ -60,6 +60,7 @@ docs/         Privacy policy draft and launch checklist
 - Thread summaries and action items. Action items become task proposals that need your approval.
 - Reply drafts: edit the draft in the app, then approve saving it to Gmail Drafts (L2). Personal AI Agent has no code that sends email, and the policy engine blocks send and forward actions.
 - Model gateway for any OpenAI-compatible API (OpenAI, Ollama, LiteLLM, vLLM). Every reply is checked against a schema and retried once. Email text reaches the model only as marked untrusted data, and the model has no tools. Without a model, summaries show the latest messages and drafts start from a template.
+- Document search uses pgvector embeddings when `LLM_EMBEDDING_MODEL` is configured, with BM25 keyword search as a fallback. Embeddings are stored in PostgreSQL; document text remains encrypted at rest.
 - Mobile: Weather and Email screens use the live API.
 
 **Accounts: email and password, plus Google**

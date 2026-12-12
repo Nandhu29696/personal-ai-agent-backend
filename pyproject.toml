@@ -10,6 +10,7 @@ dependencies = [
     "pydantic-settings>=2.6",
     "sqlalchemy[asyncio]>=2.0.36",
     "asyncpg>=0.30",
+    "pgvector>=0.4",
     "alembic>=1.14",
     "pyjwt>=2.10",
     "google-auth>=2.36",
@@ -22,6 +23,9 @@ dependencies = [
     "feedparser>=6.0",
     "tzdata>=2024.2",
     "pywebpush>=2",
+    "python-multipart>=0.0.34",
+    "pypdf>=7.3.1",
+    "pillow>=11",
 ]
 
 [dependency-groups]
