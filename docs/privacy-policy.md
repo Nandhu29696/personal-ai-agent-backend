@@ -38,6 +38,7 @@ We do not sell your data or use it for advertising. We share only what each serv
 - **Expo and Google Firebase / Apple Push Notification service**: your push token and the text of each alert, to deliver push notifications.
 - **Meta (WhatsApp Cloud API)**, only if you turn on WhatsApp: your phone number and alert text.
 - **Our email provider** [name]: your email address and alert or export emails.
+- **Your phone's or browser's speech service** (for example Google on Android, Apple on iOS), only while you talk to the assistant: your voice, to turn it into text. We receive and keep the text, as part of your chat, and never the audio.
 - **Our AI model provider, Google (Gemini)**, only while we have it enabled: the text needed for a task, such as your chat messages, email subjects and snippets or your trip details. We use it only to produce your summaries and plans. [State whether the provider keeps or trains on this data.]
 - **Our hosting provider** [name], where the database runs.
 

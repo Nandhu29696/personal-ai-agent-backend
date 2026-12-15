@@ -247,7 +247,7 @@ async def start(db: AsyncSession, user_id: uuid.UUID, conversation_id: uuid.UUID
 
 
 async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
-                now: datetime) -> AsyncIterator[Event]:
+                now: datetime, language: str | None = None) -> AsyncIterator[Event]:
     """The assistant's answer to the last user message, as events:
     text {delta} · tool {id, name, status: running|done|error, card?} · done {message_id}
     · error {message}."""
@@ -263,8 +263,13 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
     earlier_news = any(c.get("function", {}).get("name") == "get_news"
                        for m in history for c in m.get("tool_calls") or [])
     schemas = [] if is_small_talk(last_said) else [t.schema() for t in offered.values()]
-    messages = [{"role": "system", "content": await _system_prompt(db, user, ctx, offered)},
-                *history]
+    system = await _system_prompt(db, user, ctx, offered)
+    if language:
+        system += (f"\nThe user is talking in the language tagged {language}. Reply in that "
+                   "language, in its usual script, unless they ask for another one.")
+    messages = [{"role": "system", "content": system}, *history]
+    # The check for "did they ask for news" knows English words only.
+    other_language = bool(language) and not language.startswith("en")
     deadline = time.monotonic() + TURN_SECONDS
     step = 0
 
@@ -343,7 +348,8 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
         for call in answer.tool_calls:
             yield {"type": "tool", "id": call.id, "name": call.name, "status": "running"}
             result, ok = await _run_tool(ctx, call, offered, last_said,
-                                         _has_outside_text(messages), earlier_news)
+                                         _has_outside_text(messages),
+                                         earlier_news or other_language)
             content = json.dumps(result.data, ensure_ascii=False, default=str)
             if result.untrusted:
                 content = llm.untrusted(DATA_TAG, content, limit=8000)

@@ -31,6 +31,8 @@ router = APIRouter(prefix="/assistant", tags=["assistant"])
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     conversation_id: uuid.UUID | None = None
+    # The language to answer in, as a tag such as "ta-IN" (voice sends the one picked).
+    language: str | None = Field(default=None, pattern=r"^[a-z]{2,3}(-[A-Za-z0-9]{2,4})?$")
 
 
 class ConversationOut(BaseModel):
@@ -83,7 +85,7 @@ async def chat(body: ChatIn, current: CurrentUser = Depends(get_current_user),
         async with SessionLocal() as session:
             conv = await session.get(Conversation, conv_id)
             yield _sse({"type": "start", "conversation_id": str(conv_id)})
-            async for event in engine.reply(session, user_id, conv, now):
+            async for event in engine.reply(session, user_id, conv, now, body.language):
                 yield _sse(event)
 
     return StreamingResponse(events(), media_type="text/event-stream",
