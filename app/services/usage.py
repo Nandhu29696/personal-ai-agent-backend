@@ -52,6 +52,7 @@ JOB_AGENTS = {
     "gmail": "email", "news_refresh": "news",
     "news_digest": "news", "travel": "travel", "health": "health", "health_week": "health",
     "rules": "assistant", "brief": "assistant", "assistant_prune": "assistant",
+    "document_index": "assistant",
     "deliver": "notification",
 }
 

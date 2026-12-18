@@ -74,6 +74,20 @@ def test_the_helpers_read_chunk_and_rank() -> None:
     assert search.rank("anything", []) == [] and search.rank("the of", [("a", "text")]) == []
 
 
+def test_a_passage_found_by_words_and_by_meaning_comes_first() -> None:
+    # The best match by meaning, second by words: it used to be pushed out of the results.
+    assert search.fuse([["w1", "best"], ["best", "m2", "m3", "m4"]], 4)[0] == "best"
+    # Neither way of searching can crowd out the other's best passage.
+    mixed = search.fuse([["w1", "w2", "w3", "w4"], ["m1", "m2", "m3", "m4"]], 4)
+    assert set(mixed) == {"w1", "w2", "m1", "m2"}
+    # First in one list beats last in both.
+    tail = [f"x{i}" for i in range(6)]
+    assert search.fuse([["w1", *tail, "low"], ["m1", *[f"y{i}" for i in range(6)], "low"]],
+                       2) == ["w1", "m1"]
+    # Keyword search alone keeps its order.
+    assert search.fuse([["a", "b", "c"], []], 2) == ["a", "b"] and search.fuse([[], []]) == []
+
+
 async def test_embedding_client_posts_batches_and_validates_dimensions(monkeypatch) -> None:
     from app.core.config import get_settings
     from app.documents import embedding
@@ -195,12 +209,86 @@ async def test_document_search_uses_pgvector_when_embeddings_are_configured(
     monkeypatch.setattr(embedding, "is_configured", lambda: True)
     monkeypatch.setattr(embedding, "embed", fake_embed)
     h = await _signed_in(client, "vector@example.org")
-    await _upload(client, h, "blood.txt", b"Hemoglobin 13.5 g/dL", title="Blood test")
+    await _upload(client, h, "stay.txt", b"Hotel Avenida, three nights", "travel", "Lisbon hotel")
 
     me = (await client.get("/api/v1/me", headers=h)).json()["id"]
     async with db_session_factory() as db:
-        found = await service.find(db, uuid.UUID(me), "laboratory result")
-        assert found and found[0].title == "Blood test"
+        found = await service.find(db, uuid.UUID(me), "accommodation")  # no word in common
+        assert found and found[0].title == "Lisbon hotel"
+
+
+async def test_only_allowed_kinds_are_sent_for_embedding(
+        client: AsyncClient, db_session_factory, monkeypatch) -> None:
+    from sqlalchemy import func, select
+
+    from app.documents import embedding
+    from app.models import DocumentChunk
+    from app.models.base import utcnow
+
+    sent: list[str] = []
+
+    async def fake_embed(texts: list[str]) -> list[list[float]]:
+        sent.extend(texts)
+        return [[1.0] + [0.0] * 767 for _ in texts]
+
+    async def vectors() -> int:
+        async with db_session_factory() as db:
+            return await db.scalar(select(func.count(DocumentChunk.embedding)))
+
+    async def index() -> int:
+        async with db_session_factory() as db:
+            return await service.index_due(db, utcnow())
+
+    async def allow_health(on: bool) -> None:
+        res = await client.put("/api/v1/documents/settings", headers=h, json={
+            "health": on, "travel": True, "personal": False, "other": True})
+        assert res.status_code == 200
+
+    monkeypatch.setattr(embedding, "is_configured", lambda: True)
+    monkeypatch.setattr(embedding, "embed", fake_embed)
+    monkeypatch.setattr(service, "_index_again_at", 0.0)
+    h = await _signed_in(client, "private@example.org")
+
+    # Health is off by default: nothing leaves on upload, nor from the worker.
+    await _upload(client, h, "blood.txt", b"Hemoglobin 13.5 g/dL", "health")
+    assert await index() == 0
+    assert sent == [] and await vectors() == 0
+    await _upload(client, h, "stay.txt", b"Hotel Avenida, three nights", "travel")
+    assert len(sent) == 1 and "Avenida" in sent[0] and await vectors() == 1
+
+    # Turned on: the worker makes the missing vectors, once.
+    await allow_health(True)
+    assert await index() == 1 and await index() == 0
+    assert "Hemoglobin" in sent[1] and await vectors() == 2
+
+    # Turned off: its vectors are gone at once, and the hotel's stay.
+    await allow_health(False)
+    assert await vectors() == 1
+    assert await index() == 0 and len(sent) == 2
+
+
+async def test_the_worker_waits_after_the_embedding_provider_fails(
+        client: AsyncClient, db_session_factory, monkeypatch) -> None:
+    from app.documents import embedding
+    from app.models.base import utcnow
+
+    calls = 0
+
+    async def broken(_texts: list[str]) -> list[list[float]]:
+        nonlocal calls
+        calls += 1
+        raise embedding.EmbeddingError("down")
+
+    monkeypatch.setattr(embedding, "is_configured", lambda: True)
+    monkeypatch.setattr(embedding, "embed", broken)
+    monkeypatch.setattr(service, "_index_again_at", 0.0)
+    h = await _signed_in(client, "down@example.org")
+    up = await _upload(client, h, "stay.txt", b"Hotel Avenida, three nights", "travel")
+    assert up.json()["status"] == "ready" and calls == 1  # the upload itself still works
+    async with db_session_factory() as db:
+        assert await service.index_due(db, utcnow()) == 0
+        assert await service.index_due(db, utcnow()) == 0
+    assert calls == 2
 
 
 async def test_titles_files_and_text_are_stored_encrypted_and_bound_to_the_owner(

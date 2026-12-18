@@ -75,7 +75,9 @@ async def _system_prompt(db: AsyncSession, user: User, ctx: ToolContext,
         "no tables or headings, a short list only when it helps.",
         f"The user is {name}. It is {local:%A} {local.day} {local:%B %Y}, {local:%H:%M} "
         f"({ctx.tz.key}).",
-        f"Saved places: {', '.join(places) if places else 'none yet'}.",
+        f"Saved places: {', '.join(places) if places else 'none yet'}. The weather tool also "
+        "works for any other town or city in the world, so look it up instead of saying it "
+        "isn't saved.",
         "When the user greets you, thanks you or just chats, reply casually and warmly in a "
         "sentence or two, like a friend would, and ask how you can help. Don't look anything "
         "up or list their tasks unless they ask.",
@@ -100,9 +102,12 @@ async def _system_prompt(db: AsyncSession, user: User, ctx: ToolContext,
         "result says ok; if it reports an error, say what went wrong. After a change, confirm "
         "it in one sentence with the new total, then give the tool's suggestion in your own "
         "words.",
-        "You can't yet set reminders, edit or delete things, draft or send email, book or pay: "
-        "say so and name the page where they can (Tasks, Email, Travel or Health). Never say "
-        "you did something you didn't do.",
+        "You can also change weather settings when the user asks: save a town, remove a saved "
+        "place, choose the main place, turn weather warnings on or off for a place, and turn "
+        "the daily climate news on or off. Say what changed in one sentence.",
+        "You can't yet set reminders, edit or delete other things, change other settings, "
+        "draft or send email, book or pay: say so and name the page where they can (Tasks, "
+        "Email, Travel, Health or Settings). Never say you did something you didn't do.",
         *([] if "log_health" in offered else [
             "Health logging isn't available in this chat (the Health agent or its AI option "
             "is off). If the user wants to log water, sleep or exercise, tell them to log it on "
@@ -152,7 +157,7 @@ async def _history(db: AsyncSession, conversation_id: uuid.UUID) -> list[dict[st
 
 
 # The changes the chat may make without an approval card.
-CHAT_DIRECT = frozenset({"task.create", "task.complete", "health.log"})
+CHAT_DIRECT = frozenset({"task.create", "task.complete", "health.log", "weather.settings"})
 
 NOT_IN_YOUR_WORDS = ("This chat has text from other people in it (email, news or calendar), so "
                      "I only make changes you ask for in your own words. Tell me exactly what "
@@ -228,11 +233,11 @@ def _usage(answer: llm.ChatReply) -> dict[str, Any]:
 
 
 async def start(db: AsyncSession, user_id: uuid.UUID, conversation_id: uuid.UUID | None,
-                text: str, now: datetime) -> Conversation:
+                text: str, now: datetime, source: str = "chat") -> Conversation:
     """Store the user's message (in a new conversation if none is given). Commits."""
     if conversation_id is None:
         conv = Conversation(owner_user_id=user_id, title=" ".join(text.split())[:80],
-                            created_at=now, updated_at=now)
+                            source=source, created_at=now, updated_at=now)
         db.add(conv)
         await db.flush()
     else:

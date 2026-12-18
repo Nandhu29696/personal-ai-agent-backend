@@ -36,6 +36,7 @@ POLICY: dict[str, AutonomyLevel] = {
     # Asked for in the assistant chat: the user's own records, done straight away.
     "task.complete": AutonomyLevel.L2_ACT,
     "health.log": AutonomyLevel.L2_ACT,
+    "weather.settings": AutonomyLevel.L2_ACT,
 }
 # Never allowed, whatever an agent proposes. Sending email is not something Personal AI Agent does.
 BLOCKED: set[str] = {"money.transfer", "payment.create", "email.send", "email.forward"}

@@ -9,6 +9,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
@@ -33,11 +34,15 @@ class ChatIn(BaseModel):
     conversation_id: uuid.UUID | None = None
     # The language to answer in, as a tag such as "ta-IN" (voice sends the one picked).
     language: str | None = Field(default=None, pattern=r"^[a-z]{2,3}(-[A-Za-z0-9]{2,4})?$")
+    # Where it was asked: typed in the chat, or spoken to the voice assistant. Only used when
+    # a new conversation starts.
+    source: Literal["chat", "voice"] = "chat"
 
 
 class ConversationOut(BaseModel):
     id: uuid.UUID
     title: str
+    source: str = "chat"
     updated_at: datetime
 
 
@@ -78,7 +83,8 @@ async def chat(body: ChatIn, current: CurrentUser = Depends(get_current_user),
         await db.rollback()
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
                             "You've reached today's assistant limit. It resets at midnight.")
-    conv_id = (await engine.start(db, user_id, body.conversation_id, body.message, now)).id
+    conv_id = (await engine.start(db, user_id, body.conversation_id, body.message, now,
+                                  body.source)).id
 
     async def events() -> AsyncIterator[bytes]:
         # Its own session: the request's one may close before the stream ends.
@@ -95,9 +101,12 @@ async def chat(body: ChatIn, current: CurrentUser = Depends(get_current_user),
 @router.get("/conversations", response_model=list[ConversationOut])
 async def list_conversations(response: Response, limit: int = Query(20, ge=1, le=100),
                              offset: int = Query(0, ge=0),
+                             source: Literal["chat", "voice"] | None = None,
                              current: CurrentUser = Depends(get_current_user),
                              db: AsyncSession = Depends(get_db)) -> list[Conversation]:
     mine = Conversation.owner_user_id == current.user.id
+    if source is not None:
+        mine = mine & (Conversation.source == source)
     response.headers["X-Total-Count"] = str(
         await db.scalar(select(func.count()).select_from(Conversation).where(mine)) or 0)
     return list((await db.scalars(select(Conversation).where(mine)
@@ -129,8 +138,8 @@ async def read_conversation(conversation_id: uuid.UUID,
         elif m.content.strip():  # skip the empty "calling tools" steps
             shown.append(MessageOut(id=m.id, role=m.role, content=m.content,
                                     created_at=m.created_at))
-    return ConversationDetail(id=conv.id, title=conv.title, updated_at=conv.updated_at,
-                              messages=shown)
+    return ConversationDetail(id=conv.id, title=conv.title, source=conv.source,
+                              updated_at=conv.updated_at, messages=shown)
 
 
 @router.delete("/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
