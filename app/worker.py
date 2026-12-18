@@ -29,6 +29,7 @@ from app.assistant.rules import rules_due
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.logging import configure_logging, log
+from app.documents.service import index_due
 from app.email_agent.service import sync_due
 from app.health.service import health_due
 from app.health.smart import weekly_reports
@@ -262,6 +263,7 @@ SLOW_JOBS: list[Job] = [
     ("health_reports", "health_week", weekly_reports),
     ("rules_fired", "rules", rules_due),
     ("briefs_sent", "brief", briefs_due),
+    ("documents_indexed", "document_index", index_due),
     ("approvals_unstuck", "approvals_stuck", approvals.fail_stuck),
     ("usage_pruned", "usage_prune", _prune_usage),
     ("conversations_pruned", "assistant_prune", assistant_engine.prune),

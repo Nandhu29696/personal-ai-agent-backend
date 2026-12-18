@@ -3,7 +3,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_current_user, user_rate_limit
@@ -15,7 +14,7 @@ from app.weather import climate
 from app.weather import service as weather
 
 router = APIRouter(prefix="/weather", tags=["weather"])
-MAX_PLACES = 10
+MAX_PLACES = weather.MAX_PLACES
 
 
 class PlaceIn(BaseModel):
@@ -61,10 +60,7 @@ async def _place_or_404(db: AsyncSession, user_id: uuid.UUID, place_id: uuid.UUI
     return place
 
 
-async def _make_primary(db: AsyncSession, user_id: uuid.UUID, place: SavedPlace) -> None:
-    await db.execute(update(SavedPlace).where(SavedPlace.owner_user_id == user_id)
-                     .values(is_primary=False))
-    place.is_primary = True
+_make_primary = weather.make_primary
 
 
 @router.get("/search", response_model=list[SearchResult],
@@ -142,13 +138,7 @@ async def update_place(place_id: uuid.UUID, body: PlaceUpdate,
 async def delete_place(place_id: uuid.UUID, current: CurrentUser = Depends(get_current_user),
                        db: AsyncSession = Depends(get_db)) -> None:
     place = await _place_or_404(db, current.user.id, place_id)
-    was_primary = place.is_primary
-    await db.delete(place)
-    await db.flush()
-    if was_primary:
-        rest = await weather.places(db, current.user.id)
-        if rest:
-            rest[0].is_primary = True
+    await weather.remove_place(db, current.user.id, place)
     await db.commit()
 
 

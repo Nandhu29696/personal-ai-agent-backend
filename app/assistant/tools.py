@@ -32,11 +32,11 @@ from app.health import service as health_service
 from app.health.secure import seal
 from app.integrations import connections as integrations
 from app.integrations import open_meteo
-from app.models import Approval, Document, HealthLog, HealthProfile, Task, Trip
+from app.models import Approval, Document, HealthLog, HealthProfile, SavedPlace, Task, Trip
 from app.news import service as news_service
 from app.news.feeds import TOPICS as NEWS_TOPICS
 from app.services import tasks as task_service
-from app.services.timeutil import day_bounds
+from app.services.timeutil import day_bounds, is_valid_zone
 from app.weather import service as weather_service
 
 
@@ -167,41 +167,166 @@ async def get_reminders(ctx: ToolContext, a: RemindersArgs) -> ToolResult:
 # --- Weather ----------------------------------------------------------------------------------
 
 class WeatherArgs(BaseModel):
-    place: str | None = Field(None, description="A saved place's label or town, e.g. 'Work' "
-                                                "or 'Leeds'. Empty for the main place.")
+    place: str | None = Field(None, max_length=100,
+                              description="A saved place's label, or any town or city in the "
+                                          "world, e.g. 'Work', 'Leeds' or 'Tokyo'. Empty for the "
+                                          "user's main place.")
+
+
+async def _any_town(query: str) -> SavedPlace | None:
+    """A town the user hasn't saved, found by name. It is never added to the database: it only
+    carries the name and coordinates for the forecast."""
+    found = await open_meteo.search(query)
+    if not found:
+        return None
+    p = found[0]
+    return SavedPlace(label=p.name.split(",")[0], name=p.name, latitude=p.latitude,
+                      longitude=p.longitude, timezone=p.timezone)
 
 
 async def get_weather(ctx: ToolContext, a: WeatherArgs) -> ToolResult:
     saved = await weather_service.places(ctx.db, ctx.user_id)
-    if not saved:
-        return ToolResult({"error": "No saved places. The user can add one on the Weather page."})
-    place = saved[0]
-    if a.place:
-        want = a.place.strip().lower()
-        match = [p for p in saved if want in p.label.lower() or want in p.name.lower()]
-        if not match:
-            return ToolResult({"error": f"No saved place matches '{a.place}'.",
-                               "saved_places": [f"{p.label}: {p.name}" for p in saved]})
-        place = match[0]
+    want = (a.place or "").strip()
+    place: SavedPlace | None = None
+    if want:
+        low = want.lower()
+        place = next((p for p in saved if low in p.label.lower() or low in p.name.lower()), None)
+    elif saved:
+        place = saved[0]
+    else:
+        return ToolResult({"error": "No saved places and no town named. Ask which town, or "
+                                    "the user can add one on the Weather page."})
+    is_saved = place is not None
+    if place is None:
+        try:
+            place = await _any_town(want)
+        except open_meteo.WeatherError:
+            return ToolResult({"error": "Place search is unavailable right now."})
+        if place is None:
+            return ToolResult({"error": f"Couldn't find a town called '{want}'."})
     try:
         fc = await open_meteo.forecast(place.latitude, place.longitude)
     except open_meteo.WeatherError:
         return ToolResult({"error": "The forecast is unavailable right now."})
     view = weather_service.forecast_view(place, fc, await weather_service.air_or_none(place))
     cur = view["current"]
+    warnings: list[str] = [w["title"] for w in view["warnings"] + view["climate"]]
     data = {
-        "place": f"{place.label}: {place.name}",
+        "place": f"{place.label}: {place.name}" if is_saved else place.name,
         "now": {k: cur[k] for k in ("temperature", "feels_like", "summary", "wind_speed",
                                     "rain_probability", "uv_max")},
         "days": [{k: d[k] for k in ("date", "temp_min", "temp_max", "summary",
                                     "precipitation_probability")} for d in view["daily"][:4]],
-        "warnings": [w["title"] for w in view["warnings"] + view["climate"]],
+        "warnings": warnings,
         "air": view["air"] and {"aqi": view["air"]["us_aqi"], "label": view["air"]["label"]},
         "units": "°C, km/h",
     }
-    return ToolResult(data, {"kind": "weather", "place_id": str(place.id), "label": place.label,
+    return ToolResult(data, {"kind": "weather", "place_id": str(place.id) if is_saved else None,
+                             "label": place.label,
                              "temperature": cur["temperature"], "summary": cur["summary"],
-                             "warnings": data["warnings"][:2]})
+                             "warnings": warnings[:2]})
+
+
+class WeatherSettingsArgs(BaseModel):
+    change: Literal["add_place", "remove_place", "make_main", "alerts_on", "alerts_off",
+                    "climate_on", "climate_off"] = Field(
+        description="add_place: save a town; remove_place: forget a saved place; make_main: "
+                    "make a saved place the main one; alerts_on/alerts_off: weather warnings "
+                    "for a place; climate_on/climate_off: the daily climate news heads-up")
+    place: str | None = Field(None, max_length=100,
+                              description="The town, or a saved place's label. Empty for the "
+                                          "main place (alerts) or for climate news.")
+    label: str | None = Field(None, max_length=60,
+                              description="add_place only: a name for it, e.g. 'Work'. "
+                                          "Defaults to the town's name.")
+
+
+def _places_card(rows: list[SavedPlace], title: str) -> dict[str, Any]:
+    items = [{"title": p.label, "name": p.name, "main": p.is_primary,
+              "alerts": p.alerts_enabled} for p in rows]
+    return {"kind": "places", "title": title, "items": items}
+
+
+async def update_weather_settings(ctx: ToolContext, a: WeatherSettingsArgs) -> ToolResult:
+    from app.weather import climate  # noqa: PLC0415 - only needed for this one change
+
+    if a.change in ("climate_on", "climate_off"):
+        watch = await climate.get_watch(ctx.db, ctx.user_id)
+        watch.enabled = a.change == "climate_on"
+        await ctx.db.commit()
+        state = "on" if watch.enabled else "off"
+        return ToolResult({"ok": True, "climate_news": state},
+                          {"kind": "places", "title": f"Climate news {state}", "items": []})
+
+    saved = await weather_service.places(ctx.db, ctx.user_id)
+    want = (a.place or "").strip().lower()
+    match = next((p for p in saved if want and (want in p.label.lower()
+                                                 or want in p.name.lower())), None)
+
+    if a.change == "add_place":
+        if not want:
+            return ToolResult({"error": "Which town should I add?"})
+        if match is not None:
+            return ToolResult({"error": f"'{match.label}' ({match.name}) is already saved."})
+        if len(saved) >= weather_service.MAX_PLACES:
+            return ToolResult({"error": f"You can save up to {weather_service.MAX_PLACES} "
+                                        "places. Remove one first."})
+        try:
+            found = await _any_town(a.place or "")
+        except open_meteo.WeatherError:
+            return ToolResult({"error": "Place search is unavailable right now."})
+        if found is None:
+            return ToolResult({"error": f"Couldn't find a town called '{a.place}'."})
+        found.owner_user_id = ctx.user_id
+        if a.label and a.label.strip():
+            found.label = a.label.strip()[:60]
+        if not is_valid_zone(found.timezone):
+            found.timezone = "UTC"
+        ctx.db.add(found)
+        await ctx.db.flush()
+        if not saved:
+            await weather_service.make_primary(ctx.db, ctx.user_id, found)
+        await ctx.db.commit()
+        rows = await weather_service.places(ctx.db, ctx.user_id)
+        return ToolResult({"ok": True, "added": f"{found.label}: {found.name}"},
+                          _places_card(rows, "Place added"))
+
+    if a.change in ("alerts_on", "alerts_off") and not want:
+        match = saved[0] if saved else None
+    if match is None:
+        if not saved:
+            return ToolResult({"error": "No saved places yet. Ask which town to add."})
+        return ToolResult({"error": f"No saved place matches '{a.place or ''}'.",
+                           "saved_places": [f"{p.label}: {p.name}" for p in saved]})
+
+    if a.change == "remove_place":
+        name = match.label
+        await weather_service.remove_place(ctx.db, ctx.user_id, match)
+        await ctx.db.commit()
+        rows = await weather_service.places(ctx.db, ctx.user_id)
+        return ToolResult({"ok": True, "removed": name}, _places_card(rows, "Place removed"))
+    if a.change == "make_main":
+        await weather_service.make_primary(ctx.db, ctx.user_id, match)
+        title = "Main place changed"
+    else:
+        match.alerts_enabled = a.change == "alerts_on"
+        title = f"Weather alerts {'on' if match.alerts_enabled else 'off'}"
+    await ctx.db.commit()
+    rows = await weather_service.places(ctx.db, ctx.user_id)
+    return ToolResult({"ok": True, "changed": title, "place": f"{match.label}: {match.name}"},
+                      _places_card(rows, title))
+
+
+_WEATHER_CHANGE_WORDS = ("alert", "warn", "notif", "climate")
+
+
+def _weather_said(a: Any, said: str) -> bool:
+    """The place (or, with no place, what to switch) is in the user's own words, so an email
+    can't move or delete their places."""
+    if a.place:
+        want = _words(a.place) - _STOPWORDS
+        return bool(want) and want <= _words(said)
+    return any(w in said.lower() for w in _WEATHER_CHANGE_WORDS)
 
 
 # --- Email --------------------------------------------------------------------------------
@@ -567,7 +692,12 @@ TOOLS: list[Tool] = [
          "ahead).", "task", AgendaArgs, get_agenda),
     Tool("get_reminders", "Upcoming reminders.", "task", RemindersArgs, get_reminders),
     Tool("get_weather", "Current weather, the next days, warnings and air quality for a saved "
-         "place.", "weather", WeatherArgs, get_weather),
+         "place or any town or city in the world.", "weather", WeatherArgs, get_weather),
+    Tool("update_weather_settings", "Change the user's weather settings: save a town, "
+         "forget a saved place, choose the main place, turn weather warnings on or off for a "
+         "place, or turn the daily climate news on or off. Use it only when the user asks.",
+         "weather", WeatherSettingsArgs, update_weather_settings, level=AutonomyLevel.L2_ACT,
+         action="weather.settings", said_by_user=_weather_said),
     Tool("get_email", "Recent emails from the user's Gmail, optionally one category.",
          "email", EmailArgs, get_email),
     Tool("get_news", "Top news stories for the user, optionally one topic.", "news", NewsArgs,

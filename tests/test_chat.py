@@ -409,6 +409,87 @@ async def test_tasks_can_be_added_and_completed(client: AsyncClient, model: Fake
                                                          "Buy milk powder": "open"}
 
 
+async def test_spoken_conversations_are_marked_and_can_be_listed_alone(
+        client: AsyncClient, model: FakeModel) -> None:
+    h = await _login(client)
+    res = await client.post("/api/v1/assistant/chat", headers=h,
+                            json={"message": "What's due today?", "source": "voice"})
+    voice_id = next(json.loads(line[5:]) for line in res.text.splitlines()
+                    if line.startswith("data:"))["conversation_id"]
+    # A follow-up keeps the conversation's source, whatever the request says.
+    await _chat(client, h, "And tomorrow?", voice_id)
+    await _chat(client, h, "Typed question")
+
+    voice = await client.get("/api/v1/assistant/conversations?source=voice", headers=h)
+    assert voice.headers["x-total-count"] == "1"
+    assert [(c["title"], c["source"]) for c in voice.json()] == [("What's due today?", "voice")]
+    typed = (await client.get("/api/v1/assistant/conversations?source=chat", headers=h)).json()
+    assert [c["title"] for c in typed] == ["Typed question"]
+    every = (await client.get("/api/v1/assistant/conversations", headers=h)).json()
+    assert len(every) == 2
+    detail = (await client.get(f"/api/v1/assistant/conversations/{voice_id}", headers=h)).json()
+    assert detail["source"] == "voice" and len(detail["messages"]) == 4
+    bad = await client.post("/api/v1/assistant/chat", headers=h,
+                            json={"message": "Hi", "source": "email"})
+    assert bad.status_code == 422
+
+
+async def test_weather_settings_can_be_changed_from_chat(client: AsyncClient, model: FakeModel,
+                                                         monkeypatch) -> None:
+    from app.integrations import open_meteo  # noqa: PLC0415
+    from tests.test_weather import FakeMeteo  # noqa: PLC0415
+    meteo = FakeMeteo()
+    monkeypatch.setattr(open_meteo, "transport", httpx.MockTransport(meteo.handler))
+    h = await _login(client)
+
+    model.replies = [tool_reply("update_weather_settings",
+                                {"change": "add_place", "place": "Leeds", "label": "Home"}),
+                     text_reply("Saved Leeds as Home.")]
+    events = await _chat(client, h, "Save Leeds as my home in weather")
+    card = next(e["card"] for e in events if e["type"] == "tool" and e["status"] == "done")
+    assert card["kind"] == "places" and card["title"] == "Place added"
+    places = (await client.get("/api/v1/weather/places", headers=h)).json()
+    assert [(p["label"], p["is_primary"], p["alerts_enabled"]) for p in places] == [
+        ("Home", True, True)]
+
+    model.replies = [tool_reply("update_weather_settings",
+                                {"change": "add_place", "place": "Leeds"}),
+                     text_reply("Already saved.")]
+    await _chat(client, h, "Add Leeds")
+    assert "already saved" in model.requests[-1]["messages"][-1]["content"]
+
+    model.replies = [tool_reply("update_weather_settings",
+                                {"change": "alerts_off", "place": "Leeds"}),
+                     text_reply("Alerts off for Leeds.")]
+    await _chat(client, h, "Stop weather alerts for Leeds")
+    model.replies = [tool_reply("update_weather_settings", {"change": "climate_off"}),
+                     text_reply("Climate news off.")]
+    await _chat(client, h, "Turn off the climate news")
+    places = (await client.get("/api/v1/weather/places", headers=h)).json()
+    assert places[0]["alerts_enabled"] is False
+    watch = (await client.get("/api/v1/weather/climate-watch", headers=h)).json()
+    assert watch["enabled"] is False
+
+    model.replies = [tool_reply("update_weather_settings",
+                                {"change": "remove_place", "place": "Home"}),
+                     text_reply("Removed.")]
+    await _chat(client, h, "Remove home from my weather places")
+    assert (await client.get("/api/v1/weather/places", headers=h)).json() == []
+
+
+@pytest.mark.parametrize(("place", "said", "ok"), [
+    ("Leeds", "remove Leeds from my places", True),
+    ("Leeds", "what's the weather tomorrow?", False),
+    (None, "turn off the climate news", True),
+    (None, "summarise my email", False),
+])
+def test_weather_changes_must_be_in_the_users_words(place: str | None, said: str,
+                                                    ok: bool) -> None:
+    from app.assistant.tools import WeatherSettingsArgs, _weather_said  # noqa: PLC0415
+    args = WeatherSettingsArgs(change="remove_place" if place else "climate_off", place=place)
+    assert _weather_said(args, said) is ok
+
+
 async def test_changes_follow_the_approval_policy(client: AsyncClient, model: FakeModel,
                                                   monkeypatch) -> None:
     from app.agents.base import AutonomyLevel  # noqa: PLC0415

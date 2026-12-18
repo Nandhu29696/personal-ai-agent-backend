@@ -56,6 +56,7 @@ class FakeMeteo:
         self.daily_extra: dict = {}
         self.reverse_requests: list[httpx.Request] = []
         self.reverse_fails = False
+        self.towns_found = True
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if "nominatim" in str(request.url):
@@ -65,6 +66,8 @@ class FakeMeteo:
             return httpx.Response(200, json={"address": {
                 "city": "Leeds", "state": "England", "country": "United Kingdom"}})
         if "geocoding" in str(request.url):
+            if not self.towns_found:
+                return httpx.Response(200, json={})
             return httpx.Response(200, json={"results": [
                 {"name": "Leeds", "admin1": "England", "country": "United Kingdom",
                  "latitude": 53.8, "longitude": -1.55, "timezone": "Europe/London"}]})
@@ -110,6 +113,50 @@ async def _add_leeds(client: AsyncClient, h: dict) -> dict:
     res = await client.post("/api/v1/weather/places", headers=h, json={"label": "Home", **found})
     assert res.status_code == 201, res.text
     return res.json()
+
+
+async def test_assistant_weather_works_for_a_town_that_isnt_saved(
+        meteo: FakeMeteo, db_session_factory) -> None:
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    from app.assistant import tools  # noqa: PLC0415
+    from app.models import User  # noqa: PLC0415
+    async with db_session_factory() as db:
+        user = User(email="kim@example.com")
+        db.add(user)
+        await db.commit()
+        ctx = tools.ToolContext(db=db, user_id=user.id, tz=ZoneInfo("UTC"), now=datetime.now(UTC))
+
+        # No saved places and no town: ask which town rather than guess.
+        assert "error" in (await tools.get_weather(ctx, tools.WeatherArgs())).data
+
+        res = await tools.get_weather(ctx, tools.WeatherArgs(place="Leeds"))
+        assert res.data["place"] == "Leeds, England, United Kingdom"
+        assert res.data["now"]["temperature"] == 12.0
+        assert res.card["label"] == "Leeds" and res.card["place_id"] is None
+        # Looking a town up never saves it.
+        assert (await db.scalars(select(SavedPlace))).all() == []
+
+        meteo.towns_found = False
+        res = await tools.get_weather(ctx, tools.WeatherArgs(place="Nowhereville"))
+        assert res.data["error"] == "Couldn't find a town called 'Nowhereville'."
+
+
+async def test_assistant_weather_prefers_a_saved_place(
+        client: AsyncClient, meteo: FakeMeteo, db_session_factory) -> None:
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    from app.assistant import tools  # noqa: PLC0415
+    from app.models import User  # noqa: PLC0415
+    h = await _login(client)
+    home = await _add_leeds(client, h)
+    async with db_session_factory() as db:
+        user = await db.scalar(select(User).where(User.email == "alex@example.com"))
+        ctx = tools.ToolContext(db=db, user_id=user.id, tz=ZoneInfo("UTC"), now=datetime.now(UTC))
+        for asked in (None, "home"):
+            res = await tools.get_weather(ctx, tools.WeatherArgs(place=asked))
+            assert res.data["place"] == "Home: Leeds, England, United Kingdom"
+            assert res.card["place_id"] == home["id"]
 
 
 async def test_places_first_is_primary_and_owned(client: AsyncClient, meteo: FakeMeteo) -> None:

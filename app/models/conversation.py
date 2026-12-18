@@ -20,6 +20,9 @@ class Conversation(Base):
     owner_user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(120), default="")
+    # How it started: "chat" (typed) or "voice" (spoken; the text of what was heard is kept,
+    # never the audio).
+    source: Mapped[str] = mapped_column(String(10), default="chat", server_default="chat")
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
 

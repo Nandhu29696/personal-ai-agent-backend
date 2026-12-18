@@ -4,7 +4,7 @@ import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +14,25 @@ from app.integrations import open_meteo
 from app.models import SavedPlace, Task, WeatherAlertLog
 from app.notifications.service import notify
 from app.weather.rules import CLIMATE_KINDS, aqi_label, climate_warnings, describe, detect
+
+MAX_PLACES = 10
+
+
+async def make_primary(db: AsyncSession, user_id: uuid.UUID, place: SavedPlace) -> None:
+    await db.execute(update(SavedPlace).where(SavedPlace.owner_user_id == user_id)
+                     .values(is_primary=False))
+    place.is_primary = True
+
+
+async def remove_place(db: AsyncSession, user_id: uuid.UUID, place: SavedPlace) -> None:
+    """Delete a saved place; if it was the main one, the next becomes main. Doesn't commit."""
+    was_primary = place.is_primary
+    await db.delete(place)
+    await db.flush()
+    if was_primary:
+        rest = await places(db, user_id)
+        if rest:
+            rest[0].is_primary = True
 
 
 async def places(db: AsyncSession, user_id: uuid.UUID) -> list[SavedPlace]:

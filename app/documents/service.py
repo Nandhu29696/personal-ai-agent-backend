@@ -2,11 +2,13 @@
 
 import asyncio
 import hashlib
+import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import log
@@ -21,6 +23,7 @@ MAX_CHUNKS_SEARCHED = 4000
 EXCERPT_CHARS = 1200  # per passage handed to the model
 EXTRACT_SECONDS = 100  # reading text; scans take longer (extract.OCR_SECONDS)
 EMBEDDING_BATCH_SIZE = 64
+INDEX_RETRY_SECONDS = 300  # pause for the worker after the embedding provider fails
 
 
 class DocumentError(Exception):
@@ -31,11 +34,14 @@ class DocumentError(Exception):
         self.status = status
 
 
+# Medical and personal papers stay private until the user turns them on.
+DEFAULT_READABLE = {"health": False, "travel": True, "personal": False, "other": True}
+
+
 async def get_settings(db: AsyncSession, user_id: uuid.UUID) -> DocumentSettings:
     row = await db.get(DocumentSettings, user_id)
     if row is None:
-        row = DocumentSettings(user_id=user_id, health=False, travel=True,
-                               personal=False, other=True)
+        row = DocumentSettings(user_id=user_id, **DEFAULT_READABLE)
         db.add(row)
         await db.flush()
     return row
@@ -43,6 +49,44 @@ async def get_settings(db: AsyncSession, user_id: uuid.UUID) -> DocumentSettings
 
 def readable_categories(s: DocumentSettings) -> list[str]:
     return [c for c in CATEGORIES if getattr(s, c)]
+
+
+async def _may_read(db: AsyncSession, user_id: uuid.UUID, category: str) -> bool:
+    """Whether the assistant may read this kind now. Asks the database again, and doesn't
+    create the settings row, so uploads side by side can't clash over it."""
+    allowed = await db.scalar(select(getattr(DocumentSettings, category))
+                              .where(DocumentSettings.user_id == user_id))
+    return DEFAULT_READABLE[category] if allowed is None else allowed
+
+
+def _readable_in_sql() -> ColumnElement[bool]:
+    """The same rule for many users at once. Needs DocumentSettings outer-joined to Document."""
+    return or_(*(and_(Document.category == c,
+                      func.coalesce(getattr(DocumentSettings, c), DEFAULT_READABLE[c]))
+                 for c in CATEGORIES))
+
+
+def _readable_document_ids():  # noqa: ANN202
+    return (select(Document.id)
+            .outerjoin(DocumentSettings, DocumentSettings.user_id == Document.owner_user_id)
+            .where(Document.status == "ready", _readable_in_sql()))
+
+
+async def save_settings(db: AsyncSession, user_id: uuid.UUID, readable: dict[str, bool]) -> None:
+    """Store what the assistant may read. A kind that is off loses its vectors at once; one
+    that was turned on gets them from the worker (index_due), and keyword search until then."""
+    row = await get_settings(db, user_id)
+    for category in CATEGORIES:
+        setattr(row, category, readable[category])
+    await db.execute(
+        update(DocumentChunk)
+        .where(DocumentChunk.owner_user_id == user_id, DocumentChunk.embedding.is_not(None),
+               DocumentChunk.document_id.in_(select(Document.id).where(
+                   Document.owner_user_id == user_id,
+                   Document.category.notin_(readable_categories(row)))))
+        .values(embedding=None)
+        .execution_options(synchronize_session=False))
+    await db.commit()
 
 
 def title_of(doc: Document) -> str:
@@ -95,7 +139,8 @@ async def add_document(db: AsyncSession, user_id: uuid.UUID, category: str, titl
     else:
         pieces = chunk.chunks(pages)
         vectors: list[list[float] | None] = [None] * len(pieces)
-        if embedding.is_configured():
+        # Making vectors sends the text to the AI provider: only for kinds the user allows.
+        if embedding.is_configured() and await _may_read(db, user_id, category):
             try:
                 for start in range(0, len(pieces), EMBEDDING_BATCH_SIZE):
                     batch = pieces[start:start + EMBEDDING_BATCH_SIZE]
@@ -177,8 +222,11 @@ async def find(db: AsyncSession, user_id: uuid.UUID, query: str,
         if text:
             texts[str(c.id)] = (c, text)
     # The title counts too, so "my blood test" finds the report called "Blood test, March".
-    ranked = search.rank(query, [(key, f"{titles[c.document_id]} {t}")
-                                 for key, (c, t) in texts.items()], k)
+    candidates = k * 2
+    by_words = [key for key, _ in search.rank(
+        query, [(key, f"{titles[c.document_id]} {t}") for key, (c, t) in texts.items()],
+        candidates)]
+    by_meaning: list[str] = []
     if embedding.is_configured():
         try:
             query_vector = (await embedding.embed([query]))[0]
@@ -190,9 +238,8 @@ async def find(db: AsyncSession, user_id: uuid.UUID, query: str,
                     DocumentChunk.embedding.is_not(None),
                 )
                 .order_by(DocumentChunk.embedding.cosine_distance(query_vector))
-                .limit(k)
+                .limit(candidates)
             )).all()
-            vector_keys = []
             for row in vector_rows:
                 key = str(row.id)
                 if key not in texts:
@@ -200,15 +247,55 @@ async def find(db: AsyncSession, user_id: uuid.UUID, query: str,
                     if text:
                         texts[key] = (row, text)
                 if key in texts:
-                    vector_keys.append(key)
-            seen = {key for key, _ in ranked}
-            ranked = [(key, 0.0) for key in vector_keys if key not in seen] + ranked
-            ranked = ranked[:k]
+                    by_meaning.append(key)
         except embedding.EmbeddingError as exc:
             log.warning("document_query_embedding_failed", error=str(exc))
     out = []
-    for key, _ in ranked:
+    for key in search.fuse([by_words, by_meaning], k):
         c, text = texts[key]
         d = docs[c.document_id]
         out.append(Passage(d.id, titles[d.id], d.category, c.page, text[:EXCERPT_CHARS]))
     return out
+
+
+_index_again_at = 0.0  # time.monotonic() before which the worker leaves the provider alone
+
+
+async def index_due(db: AsyncSession, _now: datetime) -> int:
+    """Worker job: keep vectors in step with what each user lets the assistant read.
+
+    Removes vectors of kinds that are off, then makes one batch of missing ones for kinds that
+    are on (turned on later, or uploaded while the provider was down). Returns how many."""
+    global _index_again_at  # noqa: PLW0603
+    readable = _readable_document_ids()
+    await db.execute(
+        update(DocumentChunk)
+        .where(DocumentChunk.embedding.is_not(None), DocumentChunk.document_id.notin_(readable))
+        .values(embedding=None).execution_options(synchronize_session=False))
+    await db.commit()
+    if not embedding.is_configured() or time.monotonic() < _index_again_at:
+        return 0
+    # Random order, so a few chunks that can't be read or embedded never block the rest.
+    rows = (await db.execute(
+        select(DocumentChunk.id, DocumentChunk.owner_user_id, DocumentChunk.text_enc)
+        .where(DocumentChunk.embedding.is_(None), DocumentChunk.document_id.in_(readable))
+        .order_by(func.random()).limit(EMBEDDING_BATCH_SIZE))).all()
+    await db.commit()  # nothing stays locked while waiting for the provider
+    pieces = [(row.id, text) for row in rows
+              if (text := unseal(row.text_enc, row.owner_user_id))]
+    if not pieces:
+        return 0
+    try:
+        vectors = await embedding.embed([text for _, text in pieces])
+    except embedding.EmbeddingError as exc:
+        _index_again_at = time.monotonic() + INDEX_RETRY_SECONDS
+        log.warning("document_index_failed", error=str(exc))
+        return 0
+    for (chunk_id, _), vector in zip(pieces, vectors, strict=True):
+        # Checked again: the user may have turned this kind off in the meantime.
+        await db.execute(
+            update(DocumentChunk)
+            .where(DocumentChunk.id == chunk_id, DocumentChunk.document_id.in_(readable))
+            .values(embedding=vector).execution_options(synchronize_session=False))
+    await db.commit()
+    return len(pieces)

@@ -92,9 +92,7 @@ async def read_settings(current: CurrentUser = Depends(get_current_user),
 @router.put("/settings", response_model=SettingsOut)
 async def save_settings(body: SettingsOut, current: CurrentUser = Depends(get_current_user),
                         db: AsyncSession = Depends(get_db)) -> SettingsOut:
-    s = await service.get_settings(db, current.user.id)
-    s.health, s.travel, s.personal, s.other = body.health, body.travel, body.personal, body.other
-    await db.commit()
+    await service.save_settings(db, current.user.id, body.model_dump())
     return body
 
 
