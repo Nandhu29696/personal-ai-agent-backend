@@ -30,7 +30,57 @@ class LLMNotConfigured(Exception):
 
 
 class LLMError(Exception):
-    pass
+    """The model call failed. `status` is the HTTP status when there was one; `reason` says why
+    in a few words, and `friendly` is a sentence safe to show a user."""
+
+    def __init__(self, message: str, *, status: int | None = None, reason: str = "failed"):
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+
+    @property
+    def friendly(self) -> str:
+        return _FRIENDLY.get(self.reason, _FRIENDLY["failed"])
+
+
+_FRIENDLY = {
+    "rate_limit": "The AI service is getting too many requests right now (rate limit or daily "
+                  "quota). Wait a minute and try again.",
+    "busy": "The AI service is busy or having a problem. Try again in a moment.",
+    "key": "The AI service didn't accept the API key. An admin needs to check LLM_API_KEY.",
+    "request": "The AI service rejected the request. An admin should check the model name "
+               "(LLM_MODEL_ASSISTANT).",
+    "timeout": "The AI service took too long to answer. Try again, or ask something shorter.",
+    "network": "The assistant can't connect to the AI service. Check the internet connection "
+               "and try again.",
+    "format": "The AI service sent a reply the assistant couldn't read. Try again.",
+    "failed": "The assistant couldn't get an answer from the AI model. Try again in a moment.",
+}
+
+
+def _failure(exc: Exception, status: int | None) -> LLMError:
+    """Turn a failed HTTP call into an LLMError that says what went wrong."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+    if status == 429:
+        reason = "rate_limit"
+    elif status in (401, 403):
+        reason = "key"
+    elif status is not None and 500 <= status < 600:
+        reason = "busy"
+    elif status is not None and 400 <= status < 500:
+        reason = "request"
+    elif isinstance(exc, httpx.TimeoutException):
+        reason = "timeout"
+    elif isinstance(exc, httpx.TransportError):
+        reason = "network"
+    elif isinstance(exc, (ValueError, KeyError, IndexError)):
+        reason = "format"
+    else:
+        reason = "failed"
+    log.warning("llm_failed", reason=reason, status=status, error=type(exc).__name__)
+    return LLMError(f"Model request failed: {type(exc).__name__}"
+                    + (f" (HTTP {status})" if status else ""), status=status, reason=reason)
 
 
 def _model(profile: Profile) -> str:
@@ -80,7 +130,7 @@ async def complete_json[T: BaseModel](
             await usage.record("llm", ok=False, operation=profile, agent=agent, model=model,
                                http_status=status,
                                latency_ms=int((time.monotonic() - started) * 1000))
-            raise LLMError(f"Model request failed: {type(exc).__name__}") from exc
+            raise _failure(exc, status) from exc
 
         tokens = body.get("usage") or {}
         latency_ms = int((time.monotonic() - started) * 1000)
@@ -273,7 +323,7 @@ async def chat_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]
         await usage.record("llm", ok=False, operation="chat", agent=agent, model=model,
                            http_status=status,
                            latency_ms=int((time.monotonic() - started) * 1000))
-        raise LLMError(f"Model request failed: {type(exc).__name__}") from exc
+        raise _failure(exc, status) from exc
 
     latency_ms = int((time.monotonic() - started) * 1000)
     log.info("llm_chat", prompt_tokens=tokens.get("prompt_tokens"),

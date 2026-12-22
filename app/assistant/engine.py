@@ -309,9 +309,8 @@ async def reply(db: AsyncSession, user_id: uuid.UUID, conv: Conversation,
             yield {"type": "error", "message": "The assistant needs an AI model. An admin can "
                                                "set one up (LLM_BASE_URL)."}
             return
-        except llm.LLMError:
-            yield {"type": "error", "message": "The assistant couldn't reach the AI model. "
-                                               "Try again in a moment."}
+        except llm.LLMError as exc:
+            yield {"type": "error", "message": exc.friendly}
             return
         if answer is None:  # the stream ended without a reply
             answer = llm.ChatReply("")

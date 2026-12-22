@@ -236,7 +236,7 @@ async def test_model_failure_is_an_error_event_and_the_question_is_kept(
     model.replies = [500]
     events = await _chat(client, h, "Hello?")
     assert events[-1] == {"type": "error",
-                          "message": "The assistant couldn't reach the AI model. "
+                          "message": "The AI service is busy or having a problem. "
                                      "Try again in a moment."}
     async with db_session_factory() as db:
         roles = (await db.scalars(select(AssistantMessage.role))).all()
