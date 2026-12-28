@@ -90,7 +90,12 @@ async def test_connectors_list_every_app_with_its_status(client: AsyncClient,
                                                          graph: FakeGraph) -> None:
     h = await _login(client)
     before = {c["key"]: c for c in (await client.get("/api/v1/connectors", headers=h)).json()}
-    assert set(before) == {"gmail", "outlook", "calendar", "whatsapp"}
+    live = {k for k, c in before.items() if c["live"]}
+    assert live == {"gmail", "outlook", "calendar", "whatsapp"}
+    soon = {k: c for k, c in before.items() if not c["live"]}
+    assert {"telegram", "swiggy", "google_tasks"} <= set(soon)
+    assert all(c["status"] == "coming_soon" and c["setup"] and c["docs"].startswith("https://")
+               for c in soon.values())
     assert before["whatsapp"]["status"] == "not_connected"
     assert before["gmail"]["actions"] == ["email.draft.save"]
     assert all(c["can"] for c in before.values())
@@ -244,3 +249,7 @@ def test_connectors_name_only_known_actions() -> None:
     from app.services import approvals  # noqa: PLC0415
     for c in registry.CONNECTORS:
         assert all(a in approvals.POLICY and a not in approvals.BLOCKED for a in c.actions), c.key
+    keys = [c.key for c in registry.CONNECTORS]
+    assert len(keys) == len(set(keys))
+    # The agent doesn't spend money: no payment connectors, and none may propose a payment.
+    assert not {"razorpay", "cashfree", "upi", "paytm"} & set(keys)
