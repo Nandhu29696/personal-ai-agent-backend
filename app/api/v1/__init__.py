@@ -10,6 +10,7 @@ from app.api.v1 import (
     assistant,
     auth,
     chat,
+    connectors,
     documents,
     email,
     health,
@@ -20,6 +21,7 @@ from app.api.v1 import (
     tasks,
     travel,
     weather,
+    whatsapp_webhook,
 )
 
 router = APIRouter(prefix="/api/v1")
@@ -31,7 +33,9 @@ router.include_router(agents.router)
 router.include_router(tasks.router)
 router.include_router(approvals.router)
 router.include_router(notifications.router)
+router.include_router(whatsapp_webhook.router)
 router.include_router(integrations.router)
+router.include_router(connectors.router)
 router.include_router(weather.router)
 router.include_router(email.router)
 router.include_router(news.router)

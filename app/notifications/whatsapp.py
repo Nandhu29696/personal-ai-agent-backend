@@ -68,12 +68,24 @@ def template_text(text: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", text)[:1000]
 
 
+def webhook_configured() -> bool:
+    s = get_settings()
+    return is_configured() and bool(s.whatsapp_app_secret and s.whatsapp_verify_token)
+
+
+def signature_ok(body: bytes, header: str | None) -> bool:
+    """Meta signs each webhook delivery with the app secret (X-Hub-Signature-256)."""
+    secret = get_settings().whatsapp_app_secret
+    if not secret or not header or not header.startswith("sha256="):
+        return False
+    want = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, header.removeprefix("sha256="))
+
+
 async def send_template(to: str, template: str, text: str) -> str:
     s = get_settings()
     text = template_text(text)
-    url = (f"https://graph.facebook.com/{s.whatsapp_api_version}/"
-           f"{s.whatsapp_phone_number_id}/messages")
-    body = {
+    return await _post({
         "messaging_product": "whatsapp",
         "to": to.lstrip("+"),
         "type": "template",
@@ -82,7 +94,20 @@ async def send_template(to: str, template: str, text: str) -> str:
             "language": {"code": s.whatsapp_template_language},
             "components": [{"type": "body", "parameters": [{"type": "text", "text": text}]}],
         },
-    }
+    })
+
+
+async def reply_text(to: str, text: str) -> str:
+    """A plain reply. WhatsApp allows these only within 24 hours of the user's own message,
+    so it is used only to answer one."""
+    return await _post({"messaging_product": "whatsapp", "to": to.lstrip("+"), "type": "text",
+                        "text": {"body": text[:1000], "preview_url": False}})
+
+
+async def _post(body: dict) -> str:
+    s = get_settings()
+    url = (f"https://graph.facebook.com/{s.whatsapp_api_version}/"
+           f"{s.whatsapp_phone_number_id}/messages")
     try:
         async with httpx.AsyncClient(timeout=10, transport=transport,
                                      event_hooks=usage.http_hooks("whatsapp")) as client:

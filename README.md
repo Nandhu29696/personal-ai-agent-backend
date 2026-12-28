@@ -215,6 +215,18 @@ While the Google project is in **Testing**, only listed test users can connect, 
 
 Meta requires business verification before messaging numbers outside your test list, and each user must opt in, which the code step records.
 
+**Free testing.** A new Meta app gets a free test number that can message up to 5 numbers you add in the app. That is enough to try verification, alerts and replies. Since 1 October 2026 each business number gets 1,000 free service replies a month (replies within 24 hours of the user's message); templates such as alerts and codes are charged per message. Check Meta's current pricing page before going live.
+
+### Replies (STOP / START)
+
+Users can reply to an alert. The webhook understands only fixed commands: **STOP** turns WhatsApp alerts off, **START** turns them back on, and anything else gets a short help reply. Replies are never passed to the AI assistant. Meta's WhatsApp Business terms (section 4.7) don't allow a general-purpose AI assistant on the platform, so chatting with the assistant stays in the app.
+
+1. Choose a long random verify token, and copy the **App secret** from the Meta app (**App settings → Basic**).
+2. Set `WHATSAPP_VERIFY_TOKEN` and `WHATSAPP_APP_SECRET` in `.env` and restart the API.
+3. In the Meta app, open **WhatsApp → Configuration → Webhook**. Set the callback URL to `https://<your API host>/api/v1/webhooks/whatsapp`, enter the same verify token, save, then subscribe to the **messages** field.
+
+Every delivery is checked against Meta's signature (`X-Hub-Signature-256`), and unsigned ones are refused. Replies go only to verified numbers, and each STOP or START is written to the audit log. Without both settings the webhook answers 404.
+
 ## Deploy to a server
 
 [docs/deploy.md](docs/deploy.md) takes a fresh Ubuntu server to a running HTTPS API in about 15 minutes:

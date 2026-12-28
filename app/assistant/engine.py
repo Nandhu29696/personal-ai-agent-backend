@@ -26,6 +26,7 @@ from app.assistant.tools import Tool, ToolContext, ToolResult, available_tools
 from app.core.config import get_settings
 from app.core.logging import log
 from app.models import AssistantMessage, Conversation, User
+from app.schemas.phase1 import ApprovalOut
 from app.services import approvals, llm, usage
 from app.services.timeutil import day_bounds, user_zone
 from app.weather import service as weather_service
@@ -105,9 +106,11 @@ async def _system_prompt(db: AsyncSession, user: User, ctx: ToolContext,
         "You can also change weather settings when the user asks: save a town, remove a saved "
         "place, choose the main place, turn weather warnings on or off for a place, and turn "
         "the daily climate news on or off. Say what changed in one sentence.",
-        "You can't yet set reminders, edit or delete other things, change other settings, "
-        "draft or send email, book or pay: say so and name the page where they can (Tasks, "
-        "Email, Travel, Health or Settings). Never say you did something you didn't do.",
+        "You can set a reminder when the user asks for one: it is shown to them as a card "
+        "to approve, so say it is waiting for their OK, not that it is set.",
+        "You can't yet edit or delete other things, change other settings, draft or send "
+        "email, book or pay: say so and name the page where they can (Tasks, Email, Travel, "
+        "Health or Settings). Never say you did something you didn't do.",
         *([] if "log_health" in offered else [
             "Health logging isn't available in this chat (the Health agent or its AI option "
             "is off). If the user wants to log water, sleep or exercise, tell them to log it on "
@@ -164,6 +167,37 @@ NOT_IN_YOUR_WORDS = ("This chat has text from other people in it (email, news or
                      "to add, finish or log.")
 
 
+APPROVAL_IN_APP = "That needs your approval in the app; it can't be done from chat."
+
+
+async def _propose(ctx: ToolContext, tool: Tool, args: Any) -> tuple[ToolResult, bool]:
+    """Turn the tool's action into an approval card. Nothing changes until the user approves
+    it, on the card or on the Approvals page; the approval is bound to what the card shows."""
+    if tool.propose is None:
+        return ToolResult({"error": APPROVAL_IN_APP}), False
+    try:
+        proposed = await tool.propose(ctx, args)
+    except Exception:  # noqa: BLE001 - a failing tool must not end the conversation
+        log.exception("assistant_propose_failed", tool=tool.name)
+        await ctx.db.rollback()
+        return ToolResult({"error": f"{tool.name} failed. Try again later."}), False
+    if isinstance(proposed, ToolResult):
+        return proposed, False
+    if proposed.action_type != tool.action:  # a tool proposes only the action it names
+        return ToolResult({"error": APPROVAL_IN_APP}), False
+    try:
+        approval = await approvals.create_proposal(ctx.db, ctx.user_id, tool.agent, proposed)
+    except approvals.ApprovalError as exc:
+        await ctx.db.rollback()
+        return ToolResult({"error": str(exc)}), False
+    shown = ApprovalOut.model_validate(approval).model_dump(mode="json")
+    return ToolResult(
+        {"waiting_for_approval": True, "summary": approval.summary,
+         "note": "Nothing is done yet. Tell the user it is waiting for their OK on the card "
+                 "(or on the Approvals page). Do not say it is done."},
+        {"kind": "approval", "approval": shown}), True
+
+
 def _has_outside_text(messages: list[dict[str, Any]]) -> bool:
     """Whether any tool result in the conversation so far carries other people's words."""
     return any(m.get("role") == "tool" and str(m.get("content", "")).startswith(f"<{DATA_TAG}>")
@@ -193,17 +227,20 @@ async def _run_tool(ctx: ToolContext, call: llm.ToolCall, offered: dict[str, Too
     tool = offered.get(call.name)
     if tool is None:
         return ToolResult({"error": f"There is no tool called {call.name}."}), False
+    direct = False
     if tool.action is not None:
         # Only the user's own records change straight from the chat, and only actions named
         # here: anything else (reminders, email drafts, plans) goes through Approvals, even
-        # if a tool for it is added later.
+        # if a tool for it is added later. A tool that can propose its action makes an
+        # approval card; one that can't is refused.
         needed = approvals.POLICY.get(tool.action)
-        if (tool.action not in CHAT_DIRECT or tool.action in approvals.BLOCKED
-                or needed is None
-                or needed not in (AutonomyLevel.L0_READ, AutonomyLevel.L1_DRAFT,
-                                  AutonomyLevel.L2_ACT)):
-            return ToolResult({"error": "That needs your approval in the app; it can't be "
-                                        "done from chat."}), False
+        if tool.action in approvals.BLOCKED or needed is None:
+            return ToolResult({"error": "Personal AI Agent isn't allowed to do that."}), False
+        direct = (tool.action in CHAT_DIRECT
+                  and needed in (AutonomyLevel.L0_READ, AutonomyLevel.L1_DRAFT,
+                                 AutonomyLevel.L2_ACT))
+        if not direct and (tool.propose is None or tool.action not in approvals.EXECUTORS):
+            return ToolResult({"error": APPROVAL_IN_APP}), False
     if call.name == "get_news" and not _asked_for_news(said, earlier_news):
         return ToolResult({"note": "The user did not ask for news. Answer their message "
                                    "directly, without news."}), False
@@ -215,6 +252,8 @@ async def _run_tool(ctx: ToolContext, call: llm.ToolCall, offered: dict[str, Too
             tool.said_by_user is not None and tool.said_by_user(args, said)):
         log.info("assistant_change_refused_outside_text", tool=call.name)
         return ToolResult({"error": NOT_IN_YOUR_WORDS}), False
+    if tool.action is not None and not direct:
+        return await _propose(ctx, tool, args)
     # Tools may commit (a Google token refresh does), so no savepoint here: the conversation
     # is committed before tools run, and a failing tool's work is rolled back on its own.
     try:

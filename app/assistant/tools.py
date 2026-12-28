@@ -4,8 +4,10 @@ Each tool is a thin wrapper over a service the app already has, always scoped to
 user. Most only read (level L0).
 
 Tools that change something name an `action` from the approval engine's POLICY. The engine
-runs them only if that action is allowed at the "act" level (the user asked in the chat);
-anything that needs an approval, or is blocked, is refused.
+runs them only if that action is allowed at the "act" level (the user asked in the chat).
+A tool for an action that needs an approval has a `propose` function instead: the chat then
+creates the approval (a preview card with Approve and Cancel) and nothing happens until the
+user taps Approve. Blocked actions are refused.
 
 A tool returns `data` for the model (short, plain JSON) and a `card` the app can show. Text
 written by other people (emails, news) is marked untrusted, so the engine wraps it and the
@@ -24,7 +26,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.base import AutonomyLevel
+from app.agents.base import AutonomyLevel, ProposedAction
 from app.assistant import brief as brief_service
 from app.documents import service as documents
 from app.email_agent import service as email_service
@@ -70,6 +72,10 @@ class Tool:
     # For changes: whether the arguments match what the user typed. Once outside text
     # (email, news, calendar) is in the chat, a change runs only if this says yes.
     said_by_user: Callable[[Any, str], bool] | None = field(default=None)
+    # For actions that need an approval: what to propose (or a ToolResult explaining why not).
+    # The chat stores it as an approval card; it runs only when the user approves.
+    propose: Callable[[ToolContext, Any], Awaitable["ProposedAction | ToolResult"]] | None = (
+        field(default=None))
 
     def schema(self) -> dict[str, Any]:
         params = self.args.model_json_schema()
@@ -659,6 +665,30 @@ async def add_task(ctx: ToolContext, a: AddTaskArgs) -> ToolResult:
                       {"kind": "tasks", "title": "Task added", "items": [item], "total": 1})
 
 
+class ReminderArgs(BaseModel):
+    title: str = Field(min_length=1, max_length=300, description="What to remind them about")
+    remind_date: str | None = Field(None, description="today, tomorrow, a weekday or YYYY-MM-DD")
+    remind_time: str = Field(description="24-hour HH:MM, e.g. 18:30")
+
+
+async def needs_approval(_ctx: ToolContext, _a: Any) -> ToolResult:
+    """Never called: these tools only propose. Kept so a mistake can't run the action."""
+    return ToolResult({"error": "That needs your approval first."})
+
+
+async def propose_reminder(ctx: ToolContext, a: ReminderArgs) -> ProposedAction | ToolResult:
+    try:
+        when = _due(a.remind_date, a.remind_time, ctx)
+    except ValueError as exc:
+        return ToolResult({"error": f"Couldn't read the time: {exc}"})
+    if when is None or when <= ctx.now:
+        return ToolResult({"error": "That time has already passed. Ask for a later time."})
+    title = a.title.strip()
+    return ProposedAction(action_type="reminder.create", level=AutonomyLevel.L2_ACT,
+                          summary=f"Remind you: {title}"[:200] + f" ({_when(when, ctx.tz)})",
+                          payload={"title": title, "remind_at": when.isoformat()})
+
+
 class CompleteTaskArgs(BaseModel):
     title: str = Field(min_length=1, max_length=300, description="The task's title, or part")
 
@@ -722,6 +752,10 @@ TOOLS: list[Tool] = [
     Tool("complete_task", "Mark one of the user's open tasks as done, found by its title.",
          "task", CompleteTaskArgs, complete_task, level=AutonomyLevel.L2_ACT,
          action="task.complete", said_by_user=_title_said),
+    Tool("set_reminder", "Set a reminder for the user at a date and time. It is shown to them "
+         "as a card to approve; nothing is set until they approve it.", "task", ReminderArgs,
+         needs_approval, level=AutonomyLevel.L2_ACT, action="reminder.create",
+         said_by_user=_title_said, propose=propose_reminder),
 ]
 
 BY_NAME = {t.name: t for t in TOOLS}

@@ -219,6 +219,11 @@ class Settings(BaseSettings):
     whatsapp_template_alert: str = "personal_ai_agent_alert"
     whatsapp_template_code: str = "personal_ai_agent_code"
     whatsapp_template_language: str = "en"
+    # Incoming messages (replies like STOP) arrive at /api/v1/webhooks/whatsapp. The app
+    # secret checks each delivery's signature; the verify token answers Meta's set-up check.
+    # Empty: the webhook is off.
+    whatsapp_app_secret: str = ""
+    whatsapp_verify_token: str = ""
 
     # Model gateway: any OpenAI-compatible Chat Completions API (OpenAI, Ollama, LiteLLM…).
     # Leave LLM_BASE_URL empty to run without a model (rule-based fallbacks).
